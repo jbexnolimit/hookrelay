@@ -12,6 +12,10 @@ use tracing::{info, warn};
 const MAX_RESPONSE_BODY_CHARS: usize = 2_000;
 const CALLBACK_RETRY_SECONDS: u64 = 5;
 
+fn truncate_response_body(body: String) -> String {
+    body.chars().take(MAX_RESPONSE_BODY_CHARS).collect()
+}
+
 fn delivery_idempotency_key(delivery_id: i64) -> String {
     format!("hookrelay-delivery-{delivery_id}")
 }
@@ -58,7 +62,7 @@ pub async fn process_delivery(client: &Client, config: &Config, task: &DeliveryT
                 success,
                 http_status_code: Some(status.as_u16()),
                 response_time_ms: started.elapsed().as_millis() as u64,
-                response_body: body.chars().take(MAX_RESPONSE_BODY_CHARS).collect(),
+                response_body: truncate_response_body(body),
                 error_message: if success {
                     String::new()
                 } else {
@@ -104,7 +108,7 @@ pub async fn process_delivery(client: &Client, config: &Config, task: &DeliveryT
             Ok(response) => {
                 let status = response.status();
                 let body = response.text().await.unwrap_or_default();
-                let body: String = body.chars().take(MAX_RESPONSE_BODY_CHARS).collect();
+                let body = truncate_response_body(body);
 
                 warn!(
                     delivery_id = task.delivery_id,

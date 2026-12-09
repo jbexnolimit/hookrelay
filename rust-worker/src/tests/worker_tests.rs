@@ -1,3 +1,4 @@
+use super::{MAX_RESPONSE_BODY_CHARS, truncate_response_body};
 use super::{delivery_idempotency_key, process_delivery};
 use crate::config::Config;
 use crate::models::DeliveryTask;
@@ -120,6 +121,15 @@ async fn webhook_request_sends_stable_idempotency_key() {
         "webhook request did not contain the expected idempotency header:\n{}",
         requests[1]
     );
+}
+
+#[test]
+fn response_body_truncation_respects_character_limit() {
+    let body = "a".repeat(MAX_RESPONSE_BODY_CHARS + 100);
+
+    let truncated = truncate_response_body(body);
+
+    assert_eq!(truncated.chars().count(), MAX_RESPONSE_BODY_CHARS);
 }
 
 #[tokio::test]
