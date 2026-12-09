@@ -104,6 +104,7 @@ pub async fn process_delivery(client: &Client, config: &Config, task: &DeliveryT
             Ok(response) => {
                 let status = response.status();
                 let body = response.text().await.unwrap_or_default();
+                let body: String = body.chars().take(MAX_RESPONSE_BODY_CHARS).collect();
 
                 warn!(
                     delivery_id = task.delivery_id,
