@@ -303,6 +303,79 @@ async fn callback_retry_reuses_attempt_id_without_repeating_webhook() {
 }
 
 #[tokio::test]
+async fn inactive_claim_after_webhook_stops_before_result_callback() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let base_url = format!("http://{address}");
+
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+
+        for request_index in 0..3 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await;
+
+            let (status, body) = match request_index {
+                0 => ("200 OK", r#"{"active":true}"#),
+                1 => ("200 OK", r#"{"received":true}"#),
+                2 => ("200 OK", r#"{"active":false}"#),
+                _ => unreachable!(),
+            };
+
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            requests.push(request);
+        }
+
+        requests
+    });
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    let config = Config {
+        kafka_brokers: String::new(),
+        kafka_topic: String::new(),
+        kafka_dlq_topic: String::new(),
+        kafka_group_id: String::new(),
+        django_api_base_url: base_url.clone(),
+        http_timeout_seconds: 3,
+    };
+
+    let task = DeliveryTask {
+        delivery_id: 42,
+        claim_token: uuid::Uuid::new_v4(),
+        event_id: 7,
+        event_type: "order.created".to_string(),
+        payload: json!({"order_id": "ORD-1001"}),
+        webhook_url: format!("{base_url}/receiver"),
+    };
+
+    process_delivery(&client, &config, &task)
+        .await
+        .expect("inactive claim should stop processing without an error");
+
+    let requests = server.await.unwrap();
+
+    assert_eq!(requests.len(), 3, "unexpected number of HTTP requests");
+    assert!(requests[0].contains("POST /api/deliveries/42/heartbeat/"));
+    assert!(requests[1].contains("POST /receiver"));
+    assert!(requests[2].contains("POST /api/deliveries/42/heartbeat/"));
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.contains("/api/deliveries/42/result/")),
+        "worker must not report a result after the claim becomes inactive"
+    );
+}
+
+#[tokio::test]
 async fn inactive_claim_stops_before_calling_webhook() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

@@ -88,10 +88,15 @@ pub async fn process_delivery(client: &Client, config: &Config, task: &DeliveryT
         task.delivery_id,
     );
 
+    let callback_started = Instant::now();
+    let mut callback_attempt: u64 = 0;
+
     loop {
         if !wait_for_active_claim(client, config, task).await {
             return Ok(());
         }
+
+        callback_attempt += 1;
 
         match client.post(&callback_url).json(&result).send().await {
             Ok(response) if response.status().is_success() => {
@@ -100,6 +105,8 @@ pub async fn process_delivery(client: &Client, config: &Config, task: &DeliveryT
                     event_id = task.event_id,
                     success = result.success,
                     http_status = ?result.http_status_code,
+                    callback_attempt,
+                    callback_total_elapsed_ms = callback_started.elapsed().as_millis() as u64,
                     "Delivery result recorded by Django"
                 );
 
@@ -112,6 +119,8 @@ pub async fn process_delivery(client: &Client, config: &Config, task: &DeliveryT
 
                 warn!(
                     delivery_id = task.delivery_id,
+                    callback_attempt,
+                    callback_total_elapsed_ms = callback_started.elapsed().as_millis() as u64,
                     status = %status,
                     response = %body,
                     "Django rejected the delivery result; will retry"
@@ -120,6 +129,8 @@ pub async fn process_delivery(client: &Client, config: &Config, task: &DeliveryT
             Err(error) => {
                 warn!(
                     delivery_id = task.delivery_id,
+                    callback_attempt,
+                    callback_total_elapsed_ms = callback_started.elapsed().as_millis() as u64,
                     error = %error,
                     "Could not report delivery result to Django; will retry"
                 );

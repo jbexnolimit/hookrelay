@@ -48,6 +48,23 @@ class OutboxDispatchTests(TestCase):
         self.assertEqual(self.outbox.publish_attempts, 1)
         publish_mock.assert_called_once_with(self.outbox.task_payload)
 
+    @patch("apps.deliveries.management.commands.dispatch_outbox.publish_outbox_payload")
+    def test_expired_dispatch_lease_allows_publication_recovery(self, publish_mock):
+        # Simulate a previous dispatcher attempt that crashed before
+        # recording publication success.
+        OutboxMessage.objects.filter(pk=self.outbox.pk).update(
+            publish_attempts=1,
+            next_attempt_at=timezone.now() - timedelta(seconds=1),
+        )
+
+        call_command("dispatch_outbox")
+
+        self.outbox.refresh_from_db()
+        self.assertEqual(self.outbox.status, OutboxMessage.Status.PUBLISHED)
+        self.assertIsNotNone(self.outbox.published_at)
+        self.assertEqual(self.outbox.publish_attempts, 2)
+        publish_mock.assert_called_once_with(self.outbox.task_payload)
+
     @patch(
         "apps.deliveries.management.commands.dispatch_outbox.publish_outbox_payload",
         side_effect=RuntimeError("Kafka unavailable"),
