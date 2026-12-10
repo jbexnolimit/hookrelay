@@ -136,33 +136,50 @@ cargo build --quiet
 WORKER_BIN="${ROOT_DIR}/rust-worker/target/debug/rust-worker"
 [[ -x "${WORKER_BIN}" ]] || fail "Compiled worker binary not found"
 
-# First attempt: invalid destination. The worker must exit with an error,
-# and the consumer group must not commit source offset 1.
-set +e
+# First attempt: invalid destination. The supervised worker should retry
+# failed consumer sessions without committing the source message.
 KAFKA_BROKERS="${BOOTSTRAP}" \
 KAFKA_TOPIC="${SOURCE_TOPIC}" \
 KAFKA_GROUP_ID="${GROUP_ID}" \
 KAFKA_DLQ_TOPIC="${INVALID_DLQ}" \
 RUST_LOG=info \
-timeout 20s "${WORKER_BIN}" >"${WORKER_LOG}" 2>&1
-FAILURE_STATUS=$?
-set -e
+"${WORKER_BIN}" >"${WORKER_LOG}" 2>&1 &
+WORKER_PID=$!
 
-if [[ "${FAILURE_STATUS}" -eq 0 || "${FAILURE_STATUS}" -eq 124 ]]; then
-    fail "Expected the invalid-DLQ worker to fail promptly; exit status was ${FAILURE_STATUS}"
-fi
+wait_for_worker_log "DLQ publication failed; source message will not be committed"
+wait_for_worker_log "Kafka consumer session failed; will restart"
 
-grep -Fq "DLQ publication failed; source message will not be committed" "${WORKER_LOG}" ||
-    fail "Expected structured DLQ failure log was not found"
+# Confirm repeated failures trigger recovery while the worker remains alive.
+for attempt in $(seq 1 25); do
+    failure_count="$(grep -Fc "Kafka consumer session failed; will restart" "${WORKER_LOG}" || true)"
+    if [[ "${failure_count}" -ge 2 ]]; then
+        break
+    fi
+
+    kill -0 "${WORKER_PID}" 2>/dev/null ||
+        fail "Worker exited instead of recovering from the DLQ publication failure"
+    sleep 1
+done
+
+failure_count="$(grep -Fc "Kafka consumer session failed; will restart" "${WORKER_LOG}" || true)"
+[[ "${failure_count}" -ge 2 ]] ||
+    fail "Worker did not retry the failed consumer session"
+
+kill -0 "${WORKER_PID}" 2>/dev/null ||
+    fail "Worker did not remain alive after the DLQ publication failure"
 
 GROUP_OUTPUT="$(group_description)"
 if awk -v topic="${SOURCE_TOPIC}" \
     '$2 == topic && $4 == "1" { found = 1 }
      END { exit !found }' <<<"${GROUP_OUTPUT}"; then
-    fail "Consumer group appears to have committed past the unhandled source message"
+    fail "Consumer group appears to have committed past the message that failed DLQ publication"
 fi
 
-printf 'Verified: invalid DLQ destination fails without advancing the source offset.\n'
+printf 'Verified: DLQ publication failures trigger session recovery without committing the source offset.\n'
+
+kill -TERM "${WORKER_PID}" 2>/dev/null || true
+wait "${WORKER_PID}" || fail "Worker did not exit cleanly after SIGTERM"
+WORKER_PID=""
 
 # Second attempt: same group and source topic, now using a valid DLQ topic.
 : >"${WORKER_LOG}"

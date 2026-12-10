@@ -9,12 +9,26 @@ use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
 use rdkafka::message::Message;
 use rdkafka::producer::FutureProducer;
 
+use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 use tokio::time::sleep;
 use tracing::{error, info};
 
 const KAFKA_MAX_POLL_INTERVAL_MS: &str = "300000";
 const CONSUMER_RESTART_DELAY_SECONDS: u64 = 2;
+const MAX_RESTART_DELAY_SECONDS: u64 = 30;
+
+enum SessionOutcome {
+    Restart,
+    Shutdown,
+    Fatal(anyhow::Error),
+}
+
+fn restart_delay_seconds(failures: u32) -> u64 {
+    let exponent = failures.saturating_sub(1).min(4);
+    (CONSUMER_RESTART_DELAY_SECONDS * (1_u64 << exponent)).min(MAX_RESTART_DELAY_SECONDS)
+}
 
 async fn wait_for_shutdown_signal() -> Result<()> {
     #[cfg(unix)]
@@ -41,168 +55,222 @@ async fn wait_for_shutdown_signal() -> Result<()> {
 }
 
 pub async fn run(config: Config, http_client: reqwest::Client) -> Result<()> {
-    // Keep one shutdown listener alive across consumer restarts.
+    // Keep one shutdown listener alive across all consumer sessions.
     let shutdown_signal = wait_for_shutdown_signal();
     tokio::pin!(shutdown_signal);
 
+    let mut consecutive_failures = 0_u32;
+
     loop {
-        let producer: FutureProducer = ClientConfig::new()
-            .set("bootstrap.servers", &config.kafka_brokers)
-            .set("acks", "all")
-            .set("request.timeout.ms", "10000")
-            .set("delivery.timeout.ms", "30000")
-            .create()
-            .context("Failed to create Kafka DLQ producer")?;
+        match run_consumer_session(&config, &http_client, shutdown_signal.as_mut()).await {
+            Ok(SessionOutcome::Shutdown) => {
+                info!("Worker stopped cleanly");
+                return Ok(());
+            }
+            Ok(SessionOutcome::Fatal(error)) => {
+                return Err(error);
+            }
+            Ok(SessionOutcome::Restart) => {
+                consecutive_failures = 0;
+                info!("Restarting Kafka consumer after interrupted processing");
+            }
+            Err(error) => {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                error!(
+                    error = %error,
+                    consecutive_failures,
+                    "Kafka consumer session failed; will restart"
+                );
+            }
+        }
 
-        let consumer: StreamConsumer = ClientConfig::new()
-            .set("bootstrap.servers", &config.kafka_brokers)
-            .set("group.id", &config.kafka_group_id)
-            .set("enable.auto.commit", "false")
-            .set("enable.auto.offset.store", "false")
-            .set("auto.offset.reset", "earliest")
-            .set("max.poll.interval.ms", KAFKA_MAX_POLL_INTERVAL_MS)
-            .create()
-            .context("Failed to create Kafka consumer")?;
-
-        consumer
-            .subscribe(&[config.kafka_topic.as_str()])
-            .context("Failed to subscribe to Kafka topic")?;
-
+        let delay = restart_delay_seconds(consecutive_failures);
         info!(
-            brokers = %config.kafka_brokers,
-            topic = %config.kafka_topic,
-            group = %config.kafka_group_id,
-            "HookRelay Rust worker started; waiting for tasks"
+            delay_seconds = delay,
+            "Waiting before starting another Kafka consumer session"
         );
 
-        let mut restart_consumer = false;
-
-        loop {
-            let message = tokio::select! {
-                result = &mut shutdown_signal => {
-                    result?;
-                    info!("Shutdown signal received; stopping worker");
-                    break;
-                }
-                result = consumer.recv() => match result {
-                    Ok(message) => message,
-                    Err(error) => {
-                        error!(error = %error, "Kafka receive error");
-                        sleep(Duration::from_secs(2)).await;
-                        continue;
-                    }
-                }
-            };
-
-            let payload = match message.payload() {
-                Some(payload) => payload,
-                None => {
-                    publish_rejected_message(
-                        &producer,
-                        &config.kafka_dlq_topic,
-                        &message,
-                        "Kafka message has no payload",
-                        None,
-                    )
-                    .await?;
-
-                    consumer
-                        .commit_message(&message, CommitMode::Sync)
-                        .context("Failed to commit dead-lettered empty Kafka message")?;
-                    continue;
-                }
-            };
-
-            let task = match serde_json::from_slice::<DeliveryTask>(payload) {
-                Ok(task) => task,
-                Err(error) => {
-                    error!(
-                        error = %error,
-                        offset = message.offset(),
-                        "Invalid delivery task JSON; sending message to DLQ"
-                    );
-
-                    publish_rejected_message(
-                        &producer,
-                        &config.kafka_dlq_topic,
-                        &message,
-                        &format!("Invalid delivery task JSON: {error}"),
-                        Some(payload),
-                    )
-                    .await?;
-
-                    consumer
-                        .commit_message(&message, CommitMode::Sync)
-                        .context("Failed to commit dead-lettered invalid Kafka message")?;
-                    continue;
-                }
-            };
-
-            info!(
-                delivery_id = task.delivery_id,
-                event_id = task.event_id,
-                event_type = %task.event_type,
-                "Received delivery task"
-            );
-
-            // Do not commit the Kafka offset until Django accepts the result.
-            // If shutdown wins, cancel processing and leave the message uncommitted
-            // so Kafka can redeliver it after the worker restarts.
-            let processing_completed = tokio::select! {
-                result = tokio::time::timeout(
-                    Duration::from_secs(config.delivery_processing_timeout_seconds),
-                    worker::process_delivery(&http_client, &config, &task),
-                ) => {
-                    match result {
-                        Ok(result) => {
-                            result?;
-                            true
-                        }
-                        Err(_) => {
-                            error!(
-                                delivery_id = task.delivery_id,
-                                timeout_seconds = config.delivery_processing_timeout_seconds,
-                                "Delivery processing timed out; leaving Kafka offset uncommitted and restarting consumer"
-                            );
-                            restart_consumer = true;
-                            false
-                        }
-                    }
-                }
-                result = &mut shutdown_signal => {
-                    result?;
-                    info!(
-                        delivery_id = task.delivery_id,
-                        "Shutdown signal received during delivery; leaving Kafka offset uncommitted"
-                    );
-                    false
-                }
-            };
-
-            if !processing_completed {
-                break;
+        tokio::select! {
+            _ = sleep(Duration::from_secs(delay)) => {}
+            result = shutdown_signal.as_mut() => {
+                result.context("Shutdown signal failed during consumer restart delay")?;
+                info!("Shutdown signal received during consumer restart delay");
+                return Ok(());
             }
-
-            consumer
-                .commit_message(&message, CommitMode::Sync)
-                .context("Failed to commit processed Kafka message")?;
-
-            info!(delivery_id = task.delivery_id, "Kafka task committed");
         }
-
-        if restart_consumer {
-            // Release the old group member before creating another consumer.
-            drop(consumer);
-            drop(producer);
-
-            info!(
-                delay_seconds = CONSUMER_RESTART_DELAY_SECONDS,
-                "Restarting Kafka consumer; uncommitted task will be eligible for replay"
-            );
-            sleep(Duration::from_secs(CONSUMER_RESTART_DELAY_SECONDS)).await;
-            continue;
-        }
-
-        return Ok(());
     }
+}
+
+async fn run_consumer_session<F>(
+    config: &Config,
+    http_client: &reqwest::Client,
+    mut shutdown_signal: Pin<&mut F>,
+) -> Result<SessionOutcome>
+where
+    F: Future<Output = Result<()>>,
+{
+    let producer: FutureProducer = ClientConfig::new()
+        .set("bootstrap.servers", &config.kafka_brokers)
+        .set("acks", "all")
+        .set("request.timeout.ms", "10000")
+        .set("delivery.timeout.ms", "30000")
+        .create()
+        .context("Failed to create Kafka DLQ producer")?;
+
+    let consumer: StreamConsumer = ClientConfig::new()
+        .set("bootstrap.servers", &config.kafka_brokers)
+        .set("group.id", &config.kafka_group_id)
+        .set("enable.auto.commit", "false")
+        .set("enable.auto.offset.store", "false")
+        .set("auto.offset.reset", "earliest")
+        .set("max.poll.interval.ms", KAFKA_MAX_POLL_INTERVAL_MS)
+        .create()
+        .context("Failed to create Kafka consumer")?;
+
+    consumer
+        .subscribe(&[config.kafka_topic.as_str()])
+        .context("Failed to subscribe to Kafka topic")?;
+
+    info!(
+        brokers = %config.kafka_brokers,
+        topic = %config.kafka_topic,
+        group = %config.kafka_group_id,
+        "Kafka consumer session started; waiting for tasks"
+    );
+
+    let mut restart_consumer = false;
+
+    loop {
+        let message = tokio::select! {
+            result = shutdown_signal.as_mut() => {
+                match result {
+                    Ok(()) => {
+                        info!("Shutdown signal received; stopping worker");
+                        break;
+                    }
+                    Err(error) => {
+                        return Ok(SessionOutcome::Fatal(
+                            error.context("Shutdown signal listener failed")
+                        ));
+                    }
+                }
+            }
+            result = consumer.recv() => match result {
+                Ok(message) => message,
+                Err(error) => {
+                    return Err(error).context("Kafka receive failed");
+                }
+            }
+        };
+
+        let payload = match message.payload() {
+            Some(payload) => payload,
+            None => {
+                publish_rejected_message(
+                    &producer,
+                    &config.kafka_dlq_topic,
+                    &message,
+                    "Kafka message has no payload",
+                    None,
+                )
+                .await?;
+
+                consumer
+                    .commit_message(&message, CommitMode::Sync)
+                    .context("Failed to commit dead-lettered empty Kafka message")?;
+                continue;
+            }
+        };
+
+        let task = match serde_json::from_slice::<DeliveryTask>(payload) {
+            Ok(task) => task,
+            Err(error) => {
+                error!(
+                    error = %error,
+                    offset = message.offset(),
+                    "Invalid delivery task JSON; sending message to DLQ"
+                );
+
+                publish_rejected_message(
+                    &producer,
+                    &config.kafka_dlq_topic,
+                    &message,
+                    &format!("Invalid delivery task JSON: {error}"),
+                    Some(payload),
+                )
+                .await?;
+
+                consumer
+                    .commit_message(&message, CommitMode::Sync)
+                    .context("Failed to commit dead-lettered invalid Kafka message")?;
+                continue;
+            }
+        };
+
+        info!(
+            delivery_id = task.delivery_id,
+            event_id = task.event_id,
+            event_type = %task.event_type,
+            "Received delivery task"
+        );
+
+        // Commit only after Django accepts the result. On timeout or shutdown,
+        // leave the message uncommitted so Kafka can replay it.
+        let processing_completed = tokio::select! {
+            result = tokio::time::timeout(
+                Duration::from_secs(config.delivery_processing_timeout_seconds),
+                worker::process_delivery(http_client, config, &task),
+            ) => {
+                match result {
+                    Ok(result) => {
+                        result?;
+                        true
+                    }
+                    Err(_) => {
+                        error!(
+                            delivery_id = task.delivery_id,
+                            timeout_seconds = config.delivery_processing_timeout_seconds,
+                            "Delivery processing timed out; leaving Kafka offset uncommitted and restarting consumer"
+                        );
+                        restart_consumer = true;
+                        false
+                    }
+                }
+            }
+            result = shutdown_signal.as_mut() => {
+                match result {
+                    Ok(()) => {
+                        info!(
+                            delivery_id = task.delivery_id,
+                            "Shutdown signal received during delivery; leaving Kafka offset uncommitted"
+                        );
+                        false
+                    }
+                    Err(error) => {
+                        return Ok(SessionOutcome::Fatal(
+                            error.context("Shutdown signal listener failed")
+                        ));
+                    }
+                }
+            }
+        };
+
+        if !processing_completed {
+            break;
+        }
+
+        consumer
+            .commit_message(&message, CommitMode::Sync)
+            .context("Failed to commit processed Kafka message")?;
+
+        info!(delivery_id = task.delivery_id, "Kafka task committed");
+    }
+
+    if restart_consumer {
+        drop(consumer);
+        drop(producer);
+        return Ok(SessionOutcome::Restart);
+    }
+
+    Ok(SessionOutcome::Shutdown)
 }
