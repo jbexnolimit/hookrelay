@@ -6,10 +6,12 @@ WORKER_DIR="${ROOT_DIR}/rust-worker"
 WORKER_BIN="${WORKER_BIN:-${WORKER_DIR}/target/debug/rust-worker}"
 
 MAX_RESTART_DELAY=30
+WORKER_SHUTDOWN_GRACE_SECONDS="${WORKER_SHUTDOWN_GRACE_SECONDS:-10}"
 restart_delay=2
 restart_attempt=0
 child_pid=""
 sleep_pid=""
+shutdown_watchdog_pid=""
 stopping=0
 
 log() {
@@ -17,12 +19,29 @@ log() {
 }
 
 shutdown() {
+    if (( stopping )); then
+        return
+    fi
     stopping=1
 
     log "Shutdown requested"
     if [[ -n "${child_pid}" ]]; then
-        log "Sending SIGTERM to worker PID ${child_pid}"
-        kill -TERM "${child_pid}" 2>/dev/null || true
+        local worker_pid="${child_pid}"
+        log "Sending SIGTERM to worker PID ${worker_pid}"
+        kill -TERM "${worker_pid}" 2>/dev/null || true
+
+        (
+            timer_pid=""
+            trap 'if [[ -n "${timer_pid}" ]]; then kill "${timer_pid}" 2>/dev/null || true; fi; exit 0' INT TERM
+            sleep "${WORKER_SHUTDOWN_GRACE_SECONDS}" &
+            timer_pid=$!
+            wait "${timer_pid}" || exit 0
+            if kill -0 "${worker_pid}" 2>/dev/null; then
+                log "Worker did not stop within ${WORKER_SHUTDOWN_GRACE_SECONDS}s; sending SIGKILL"
+                kill -KILL "${worker_pid}" 2>/dev/null || true
+            fi
+        ) &
+        shutdown_watchdog_pid=$!
     fi
 
     if [[ -n "${sleep_pid}" ]]; then
@@ -55,6 +74,13 @@ while (( ! stopping )); do
     if (( stopping )); then
         wait "${child_pid}" || true
         child_pid=""
+
+        if [[ -n "${shutdown_watchdog_pid}" ]]; then
+            kill -TERM "${shutdown_watchdog_pid}" 2>/dev/null || true
+            wait "${shutdown_watchdog_pid}" 2>/dev/null || true
+            shutdown_watchdog_pid=""
+        fi
+
         log "Worker supervisor stopped"
         exit 0
     fi
