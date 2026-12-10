@@ -7,6 +7,7 @@ WORKER_BIN="${WORKER_BIN:-${WORKER_DIR}/target/debug/rust-worker}"
 
 MAX_RESTART_DELAY=30
 restart_delay=2
+restart_attempt=0
 child_pid=""
 sleep_pid=""
 stopping=0
@@ -18,7 +19,9 @@ log() {
 shutdown() {
     stopping=1
 
+    log "Shutdown requested"
     if [[ -n "${child_pid}" ]]; then
+        log "Sending SIGTERM to worker PID ${child_pid}"
         kill -TERM "${child_pid}" 2>/dev/null || true
     fi
 
@@ -58,18 +61,20 @@ while (( ! stopping )); do
 
     child_pid=""
 
+    elapsed=$(( $(date +%s) - started_at ))
+
     if (( exit_status == 0 )); then
-        log "Worker exited normally; supervisor will stop"
+        log "Worker exited normally after ${elapsed}s; supervisor will stop"
         exit 0
     fi
 
-    elapsed=$(( $(date +%s) - started_at ))
-
     if (( elapsed >= 60 )); then
         restart_delay=2
+        restart_attempt=0
     fi
 
-    log "Worker exited with status ${exit_status}; restarting in ${restart_delay}s"
+    restart_attempt=$(( restart_attempt + 1 ))
+    log "Worker failed: exit_status=${exit_status}, uptime=${elapsed}s, restart_attempt=${restart_attempt}, next_restart_delay=${restart_delay}s"
 
     sleep "${restart_delay}" &
     sleep_pid=$!
