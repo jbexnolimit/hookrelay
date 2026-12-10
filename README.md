@@ -182,12 +182,25 @@ http://127.0.0.1:8001
 
 ### 5. Start the Rust worker
 
-Open another terminal:
+Open another terminal from the project root.
+
+**Recommended: supervised mode**
+
+```bash
+cd ~/projects/hookrelay
+./scripts/run-worker-supervised.sh
+```
+
+The supervisor builds the worker and restarts it after unexpected failures using exponential backoff from 2 to 30 seconds. If the worker runs for at least 60 seconds before failing, the delay resets. A normal exit stops the supervisor. Press `Ctrl+C` to request graceful shutdown.
+
+**Direct mode for debugging**
 
 ```bash
 cd ~/projects/hookrelay/rust-worker
 cargo run
 ```
+
+Direct mode does not automatically restart the worker. Avoid running both modes simultaneously for the same workload.
 
 The worker connects to Kafka, consumes delivery tasks, sends HTTP requests to webhook endpoints, and reports delivery results back to Django.
 
