@@ -9,6 +9,7 @@ pub struct Config {
     pub kafka_group_id: String,
     pub django_api_base_url: String,
     pub http_timeout_seconds: u64,
+    pub delivery_processing_timeout_seconds: u64,
 }
 
 impl Config {
@@ -22,6 +23,15 @@ impl Config {
             anyhow::bail!("HTTP_TIMEOUT_SECONDS must be greater than zero");
         }
 
+        let delivery_processing_timeout_seconds = env::var("DELIVERY_PROCESSING_TIMEOUT_SECONDS")
+            .unwrap_or_else(|_| "240".to_string())
+            .parse::<u64>()
+            .context("DELIVERY_PROCESSING_TIMEOUT_SECONDS must be a positive integer")?;
+
+        if delivery_processing_timeout_seconds == 0 {
+            anyhow::bail!("DELIVERY_PROCESSING_TIMEOUT_SECONDS must be greater than zero");
+        }
+
         Ok(Self {
             kafka_brokers: env_or("KAFKA_BROKERS", "127.0.0.1:9092"),
             kafka_topic: env_or("KAFKA_TOPIC", "hookrelay.delivery-tasks"),
@@ -29,6 +39,7 @@ impl Config {
             kafka_group_id: env_or("KAFKA_GROUP_ID", "hookrelay-rust-worker"),
             django_api_base_url: env_or("DJANGO_API_BASE_URL", "http://127.0.0.1:8001"),
             http_timeout_seconds,
+            delivery_processing_timeout_seconds,
         })
     }
 }

@@ -93,6 +93,7 @@ async fn webhook_request_sends_stable_idempotency_key() {
         kafka_group_id: String::new(),
         django_api_base_url: base_url.clone(),
         http_timeout_seconds: 3,
+        delivery_processing_timeout_seconds: 240,
     };
 
     let task = DeliveryTask {
@@ -174,6 +175,7 @@ async fn temporary_heartbeat_failure_waits_for_recovery_before_webhook() {
         kafka_group_id: String::new(),
         django_api_base_url: base_url.clone(),
         http_timeout_seconds: 3,
+        delivery_processing_timeout_seconds: 240,
     };
 
     let task = DeliveryTask {
@@ -244,6 +246,7 @@ async fn callback_retry_reuses_attempt_id_without_repeating_webhook() {
         kafka_group_id: String::new(),
         django_api_base_url: base_url.clone(),
         http_timeout_seconds: 3,
+        delivery_processing_timeout_seconds: 240,
     };
 
     let claim_token = uuid::Uuid::new_v4();
@@ -346,6 +349,7 @@ async fn inactive_claim_after_webhook_stops_before_result_callback() {
         kafka_group_id: String::new(),
         django_api_base_url: base_url.clone(),
         http_timeout_seconds: 3,
+        delivery_processing_timeout_seconds: 240,
     };
 
     let task = DeliveryTask {
@@ -406,6 +410,7 @@ async fn inactive_claim_stops_before_calling_webhook() {
         kafka_group_id: String::new(),
         django_api_base_url: base_url.clone(),
         http_timeout_seconds: 3,
+        delivery_processing_timeout_seconds: 240,
     };
 
     let task = DeliveryTask {

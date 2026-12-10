@@ -101,6 +101,7 @@ KAFKA_GROUP_ID=hookrelay-rust-worker
 
 DJANGO_API_BASE_URL=http://127.0.0.1:8001
 HTTP_TIMEOUT_SECONDS=10
+DELIVERY_PROCESSING_TIMEOUT_SECONDS=240
 ```
 
 Use the same database credentials in the root and Django environment files.
@@ -284,6 +285,14 @@ if the worker or network fails before the result is recorded. Each reported
 delivery attempt has its own `attempt_id`; this is distinct from the stable
 idempotency key for the logical delivery.
 
+### Delivery processing timeout
+
+The Rust worker bounds each delivery-processing operation with `DELIVERY_PROCESSING_TIMEOUT_SECONDS`, which defaults to `240` seconds. The worker configures Kafka's `max.poll.interval.ms` to `300000` milliseconds (5 minutes), so the processing timeout is shorter than the consumer's maximum poll interval under the default configuration.
+
+If processing exceeds the configured timeout, the worker cancels the processing future, leaves the Kafka message uncommitted, drops the current consumer, waits briefly, and creates a new consumer using the same group. Kafka can then redeliver the uncommitted message. The timeout does not guarantee that an already-sent HTTP request was not processed by its receiver; webhook receivers should enforce the stable `Idempotency-Key` to protect against duplicate side effects.
+
+Set `DELIVERY_PROCESSING_TIMEOUT_SECONDS` in `rust-worker/.env` to change the limit. It must be a positive integer. Keep it below the configured Kafka `max.poll.interval.ms` with enough margin for consumer restart and scheduling delays.
+
 ### Claim-token protection
 
 Each published delivery task carries a unique claim token. The Rust worker
@@ -411,6 +420,22 @@ The delivery test suite covers:
 - Transactional outbox creation and dispatch
 - Callback idempotency
 - Late delivery callbacks
+
+### Rust worker reliability integration tests
+
+Run these commands from the repository root. They require Docker, the running Kafka container, Rust/Cargo, and Python 3. Each test creates uniquely named Kafka topics and retains them for inspection.
+
+Verify processing timeout, consumer restart, message replay, stable idempotency key, and eventual offset commit:
+
+```bash
+bash scripts/test-worker-timeout-integration.sh
+```
+
+Verify graceful shutdown leaves an interrupted delivery uncommitted and that it can be replayed after restart:
+
+```bash
+bash scripts/test-worker-shutdown-integration.sh
+```
 
 ## Dead-Letter Queue (DLQ)
 
