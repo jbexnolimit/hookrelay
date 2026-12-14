@@ -8,7 +8,8 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.core.authentication import (
-    HasIntegrationCredential,
+    GatekeeperUserAuthentication,
+    HasClientAccess,
     IntegrationCredentialAuthentication,
 )
 from apps.deliveries.models import Delivery, DeliveryAttempt
@@ -16,8 +17,11 @@ from apps.events.models import Event
 
 
 class TenantAnalyticsView(APIView):
-    authentication_classes = [IntegrationCredentialAuthentication]
-    permission_classes = [HasIntegrationCredential]
+    authentication_classes = [
+        GatekeeperUserAuthentication,
+        IntegrationCredentialAuthentication,
+    ]
+    permission_classes = [HasClientAccess]
 
 
 class AnalyticsSummaryView(TenantAnalyticsView):
