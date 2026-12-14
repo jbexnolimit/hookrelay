@@ -148,3 +148,6 @@ MAILERS = {
         'BACKEND': 'django.core.mail.backends.console.EmailBackend',
     },
 }
+
+# Server-side URL used to validate human identities with Gatekeeper.
+GATEKEEPER_URL = os.getenv("GATEKEEPER_URL", "").rstrip("/")

@@ -2,7 +2,9 @@ from rest_framework import viewsets
 from rest_framework.exceptions import ValidationError
 
 from apps.core.authentication import (
-    HasIntegrationCredential,
+    GatekeeperUserAuthentication,
+    HasClientAccess,
+    HasClientWriteAccess,
     IntegrationCredentialAuthentication,
 )
 
@@ -14,8 +16,11 @@ class WebhookEndpointViewSet(viewsets.ModelViewSet):
     """Tenant-scoped CRUD for webhook endpoint configuration."""
 
     serializer_class = WebhookEndpointSerializer
-    authentication_classes = [IntegrationCredentialAuthentication]
-    permission_classes = [HasIntegrationCredential]
+    authentication_classes = [
+        GatekeeperUserAuthentication,
+        IntegrationCredentialAuthentication,
+    ]
+    permission_classes = [HasClientWriteAccess]
 
     def get_queryset(self):
         queryset = WebhookEndpoint.objects.filter(

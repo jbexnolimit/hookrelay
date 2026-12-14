@@ -8,7 +8,8 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
 from apps.core.authentication import (
-    HasIntegrationCredential,
+    GatekeeperUserAuthentication,
+    HasClientWriteAccess,
     IntegrationCredentialAuthentication,
 )
 from apps.deliveries.models import Delivery
@@ -29,8 +30,11 @@ class EventViewSet(
     """Create events and inspect them; event records cannot be edited/deleted via API."""
 
     serializer_class = EventSerializer
-    authentication_classes = [IntegrationCredentialAuthentication]
-    permission_classes = [HasIntegrationCredential]
+    authentication_classes = [
+        GatekeeperUserAuthentication,
+        IntegrationCredentialAuthentication,
+    ]
+    permission_classes = [HasClientWriteAccess]
 
     def get_queryset(self):
         return Event.objects.filter(client=self.request.auth.client)

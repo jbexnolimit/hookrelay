@@ -7,7 +7,9 @@ from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
 from apps.core.authentication import (
-    HasIntegrationCredential,
+    GatekeeperUserAuthentication,
+    HasClientAccess,
+    HasClientWriteAccess,
     IntegrationCredentialAuthentication,
 )
 from .permissions import WorkerSecretPermission
@@ -34,13 +36,21 @@ class DeliveryViewSet(
     """Read-only delivery history with query-parameter filters."""
 
     serializer_class = DeliverySerializer
-    authentication_classes = [IntegrationCredentialAuthentication]
-    permission_classes = [HasIntegrationCredential]
+    authentication_classes = [
+        GatekeeperUserAuthentication,
+        IntegrationCredentialAuthentication,
+    ]
+    permission_classes = [HasClientAccess]
 
     def get_permissions(self):
-        # Worker callbacks use machine credentials, not browser/client auth.
+        # Worker callbacks keep their existing worker-secret protection.
         if getattr(self, "action", None) in {"heartbeat", "result"}:
             return [WorkerSecretPermission()]
+
+        # Manual retries mutate delivery state and require write access.
+        if getattr(self, "action", None) == "retry":
+            return [HasClientWriteAccess()]
+
         return super().get_permissions()
 
     queryset = Delivery.objects.select_related(
