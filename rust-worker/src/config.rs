@@ -8,12 +8,22 @@ pub struct Config {
     pub kafka_dlq_topic: String,
     pub kafka_group_id: String,
     pub django_api_base_url: String,
+    pub worker_secret: String,
     pub http_timeout_seconds: u64,
     pub delivery_processing_timeout_seconds: u64,
 }
 
 impl Config {
     pub fn from_env() -> Result<Self> {
+        let worker_secret =
+            env::var("HOOKRELAY_WORKER_SECRET").context("HOOKRELAY_WORKER_SECRET must be set")?;
+
+        if worker_secret.trim().len() < 32 {
+            anyhow::bail!(
+                "HOOKRELAY_WORKER_SECRET must contain at least 32 non-whitespace characters"
+            );
+        }
+
         let http_timeout_seconds = env::var("HTTP_TIMEOUT_SECONDS")
             .unwrap_or_else(|_| "10".to_string())
             .parse::<u64>()
@@ -38,6 +48,7 @@ impl Config {
             kafka_dlq_topic: env_or("KAFKA_DLQ_TOPIC", "hookrelay.delivery-tasks.dlq"),
             kafka_group_id: env_or("KAFKA_GROUP_ID", "hookrelay-rust-worker"),
             django_api_base_url: env_or("DJANGO_API_BASE_URL", "http://127.0.0.1:8001"),
+            worker_secret,
             http_timeout_seconds,
             delivery_processing_timeout_seconds,
         })

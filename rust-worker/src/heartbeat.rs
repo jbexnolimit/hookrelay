@@ -30,6 +30,7 @@ async fn refresh_heartbeat(
 
     match client
         .post(&heartbeat_url)
+        .header("X-HookRelay-Worker-Secret", &config.worker_secret)
         .json(&json!({ "claim_token": task.claim_token }))
         .send()
         .await

@@ -7,6 +7,10 @@ from rest_framework.decorators import action
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
+from apps.core.authentication import (
+    HasIntegrationCredential,
+    IntegrationCredentialAuthentication,
+)
 from apps.deliveries.models import Delivery
 from apps.deliveries.outbox import enqueue_delivery_task
 from apps.deliveries.serializers import DeliverySerializer
@@ -25,8 +29,11 @@ class EventViewSet(
     """Create events and inspect them; event records cannot be edited/deleted via API."""
 
     serializer_class = EventSerializer
-    permission_classes = [AllowAny]  # Add authentication before production deployment.
-    queryset = Event.objects.all()
+    authentication_classes = [IntegrationCredentialAuthentication]
+    permission_classes = [HasIntegrationCredential]
+
+    def get_queryset(self):
+        return Event.objects.filter(client=self.request.auth.client)
 
     def _response_data(self, event, idempotent_replay=False, deliveries=None):
         if deliveries is None:
@@ -68,7 +75,8 @@ class EventViewSet(
 
         if idempotency_key:
             existing = Event.objects.filter(
-                idempotency_key=idempotency_key
+                client=request.auth.client,
+                idempotency_key=idempotency_key,
             ).first()
 
             if existing:
@@ -78,9 +86,10 @@ class EventViewSet(
                 )
 
         with transaction.atomic():
-            event = serializer.save()
+            event = serializer.save(client=request.auth.client)
 
             endpoints = WebhookEndpoint.objects.filter(
+                client=event.client,
                 is_active=True,
                 event_types__contains=[event.event_type],
             ).order_by("id")

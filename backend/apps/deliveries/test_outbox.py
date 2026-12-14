@@ -6,6 +6,7 @@ from django.core.management import call_command
 from django.test import TestCase
 from django.utils import timezone
 
+from apps.core.models import Client
 from apps.deliveries.models import Delivery, OutboxMessage
 from apps.deliveries.outbox import enqueue_delivery_task
 from apps.events.models import Event
@@ -14,11 +15,18 @@ from apps.webhooks.models import WebhookEndpoint
 
 class OutboxDispatchTests(TestCase):
     def setUp(self):
+        self.tenant = Client.objects.create(
+            client_no="outbox-test",
+            name="Outbox Test Tenant",
+            email="outbox-test@example.com",
+        )
         self.event = Event.objects.create(
+            client=self.tenant,
             event_type="order.created",
             payload={"order_ref": "ORD-OUTBOX-TEST"},
         )
         self.endpoint = WebhookEndpoint.objects.create(
+            client=self.tenant,
             slug="outbox-test",
             name="Outbox Test",
             url="https://example.com/webhooks/orders",

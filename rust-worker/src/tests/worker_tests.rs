@@ -92,6 +92,7 @@ async fn webhook_request_sends_stable_idempotency_key() {
         kafka_dlq_topic: String::new(),
         kafka_group_id: String::new(),
         django_api_base_url: base_url.clone(),
+        worker_secret: "test-worker-secret-that-is-at-least-32-bytes".to_string(),
         http_timeout_seconds: 3,
         delivery_processing_timeout_seconds: 240,
     };
@@ -174,6 +175,7 @@ async fn temporary_heartbeat_failure_waits_for_recovery_before_webhook() {
         kafka_dlq_topic: String::new(),
         kafka_group_id: String::new(),
         django_api_base_url: base_url.clone(),
+        worker_secret: "test-worker-secret-that-is-at-least-32-bytes".to_string(),
         http_timeout_seconds: 3,
         delivery_processing_timeout_seconds: 240,
     };
@@ -245,6 +247,7 @@ async fn callback_retry_reuses_attempt_id_without_repeating_webhook() {
         kafka_dlq_topic: String::new(),
         kafka_group_id: String::new(),
         django_api_base_url: base_url.clone(),
+        worker_secret: "test-worker-secret-that-is-at-least-32-bytes".to_string(),
         http_timeout_seconds: 3,
         delivery_processing_timeout_seconds: 240,
     };
@@ -348,6 +351,7 @@ async fn inactive_claim_after_webhook_stops_before_result_callback() {
         kafka_dlq_topic: String::new(),
         kafka_group_id: String::new(),
         django_api_base_url: base_url.clone(),
+        worker_secret: "test-worker-secret-that-is-at-least-32-bytes".to_string(),
         http_timeout_seconds: 3,
         delivery_processing_timeout_seconds: 240,
     };
@@ -409,6 +413,7 @@ async fn inactive_claim_stops_before_calling_webhook() {
         kafka_dlq_topic: String::new(),
         kafka_group_id: String::new(),
         django_api_base_url: base_url.clone(),
+        worker_secret: "test-worker-secret-that-is-at-least-32-bytes".to_string(),
         http_timeout_seconds: 3,
         delivery_processing_timeout_seconds: 240,
     };
