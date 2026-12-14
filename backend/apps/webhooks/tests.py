@@ -1,4 +1,7 @@
 from django.test import TestCase
+
+from apps.core.credentials import issue_integration_credential
+from apps.core.models import Client
 from rest_framework.test import APIClient
 
 from apps.webhooks.models import WebhookEndpoint
@@ -7,6 +10,15 @@ from apps.webhooks.models import WebhookEndpoint
 class WebhookEndpointURLValidationTests(TestCase):
     def setUp(self):
         self.client = APIClient()
+        self.tenant = Client.objects.create(
+            client_no="webhook-test-tenant",
+            name="Webhook Test Tenant",
+            email="webhook-test@example.com",
+        )
+        _, token = issue_integration_credential(
+            self.tenant, "webhook-tests"
+        )
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
         self.payload = {
             "slug": "url-validation-test",
             "name": "URL Validation Test",
@@ -55,3 +67,60 @@ class WebhookEndpointURLValidationTests(TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn("url", response.data)
         self.assertEqual(WebhookEndpoint.objects.count(), 0)
+
+    def test_anonymous_requests_cannot_list_or_create_endpoints(self):
+        anonymous = APIClient()
+
+        list_response = anonymous.get("/api/webhooks/")
+        create_response = anonymous.post(
+            "/api/webhooks/",
+            self.payload,
+            format="json",
+        )
+
+        self.assertIn(list_response.status_code, (401, 403))
+        self.assertIn(create_response.status_code, (401, 403))
+        self.assertEqual(WebhookEndpoint.objects.count(), 0)
+
+    def test_tenant_only_lists_and_retrieves_its_own_endpoints(self):
+        own_response = self.client.post(
+            "/api/webhooks/",
+            self.payload,
+            format="json",
+        )
+        self.assertEqual(own_response.status_code, 201)
+        own_id = own_response.data["id"]
+
+        other_tenant = Client.objects.create(
+            client_no="webhook-other-tenant",
+            name="Other Webhook Tenant",
+            email="other-webhook@example.com",
+        )
+        other_endpoint = WebhookEndpoint.objects.create(
+            client=other_tenant,
+            slug="private-endpoint",
+            name="Private Endpoint",
+            url="https://other.example.com/hook",
+            event_types=["order.created"],
+        )
+
+        list_response = self.client.get("/api/webhooks/")
+        self.assertEqual(list_response.status_code, 200)
+        listed_ids = {item["id"] for item in list_response.data}
+        self.assertEqual(listed_ids, {own_id})
+
+        foreign_detail = self.client.get(
+            f"/api/webhooks/{other_endpoint.pk}/"
+        )
+        self.assertEqual(foreign_detail.status_code, 404)
+
+    def test_created_endpoint_is_owned_by_authenticated_tenant(self):
+        response = self.client.post(
+            "/api/webhooks/",
+            self.payload,
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 201)
+        endpoint = WebhookEndpoint.objects.get(pk=response.data["id"])
+        self.assertEqual(endpoint.client_id, self.tenant.pk)

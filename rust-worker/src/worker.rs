@@ -98,7 +98,13 @@ pub async fn process_delivery(client: &Client, config: &Config, task: &DeliveryT
 
         callback_attempt += 1;
 
-        match client.post(&callback_url).json(&result).send().await {
+        match client
+            .post(&callback_url)
+            .header("X-HookRelay-Worker-Secret", &config.worker_secret)
+            .json(&result)
+            .send()
+            .await
+        {
             Ok(response) if response.status().is_success() => {
                 info!(
                     delivery_id = task.delivery_id,

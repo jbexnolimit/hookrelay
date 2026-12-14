@@ -17,6 +17,9 @@ from dotenv import load_dotenv
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
+# Dedicated machine-to-machine authentication for Rust worker callbacks.
+HOOKRELAY_WORKER_SECRET = os.getenv("HOOKRELAY_WORKER_SECRET", "")
+
 
 
 # Quick-start development settings - unsuitable for production

@@ -6,7 +6,11 @@ from django.utils import timezone
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
-from rest_framework.permissions import AllowAny
+from apps.core.authentication import (
+    HasIntegrationCredential,
+    IntegrationCredentialAuthentication,
+)
+from .permissions import WorkerSecretPermission
 from rest_framework.response import Response
 
 from .outbox import enqueue_delivery_task
@@ -30,7 +34,15 @@ class DeliveryViewSet(
     """Read-only delivery history with query-parameter filters."""
 
     serializer_class = DeliverySerializer
-    permission_classes = [AllowAny]  # Add authentication before production deployment.
+    authentication_classes = [IntegrationCredentialAuthentication]
+    permission_classes = [HasIntegrationCredential]
+
+    def get_permissions(self):
+        # Worker callbacks use machine credentials, not browser/client auth.
+        if getattr(self, "action", None) in {"heartbeat", "result"}:
+            return [WorkerSecretPermission()]
+        return super().get_permissions()
+
     queryset = Delivery.objects.select_related(
                 "event",
                 "endpoint",
@@ -40,6 +52,17 @@ class DeliveryViewSet(
 
     def get_queryset(self):
         queryset = super().get_queryset()
+
+        # Worker callbacks authenticate separately with the worker secret.
+        if getattr(self, "action", None) in {"heartbeat", "result"}:
+            return queryset
+
+        # Never expose delivery records belonging to another client.
+        credential = getattr(self.request, "auth", None)
+        if credential is None or not hasattr(credential, "client_id"):
+            return queryset.none()
+        queryset = queryset.filter(event__client_id=credential.client_id)
+
         status_value = self.request.query_params.get("status")
         if status_value:
             if status_value not in Delivery.Status.values:

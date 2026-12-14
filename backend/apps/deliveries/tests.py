@@ -10,7 +10,9 @@ from apps.deliveries.retry import (
 )
 from unittest.mock import patch, call
 from django.core.management import call_command
-from django.test import TestCase
+from django.test import TestCase, override_settings
+from apps.core.models import Client
+from apps.core.credentials import issue_integration_credential
 from apps.events.models import Event
 from apps.webhooks.models import WebhookEndpoint
 from rest_framework.test import APIClient
@@ -100,7 +102,13 @@ class RetrySchedulingTests(SimpleTestCase):
 
 class DeliveryRetryCommandTests(TestCase):
     def setUp(self):
+        tenant = Client.objects.create(
+            client_no="retry-command-test",
+            name="Retry Command Test",
+            email="retry-command@example.com",
+        )
         event = Event.objects.create(
+            client=tenant,
             event_type="order.created",
             payload={
                 "order_ref": "ORD-RETRY-TEST",
@@ -110,6 +118,7 @@ class DeliveryRetryCommandTests(TestCase):
             },
         )
         endpoint = WebhookEndpoint.objects.create(
+            client=tenant,
             slug="retry-test",
             name="Retry Test",
             url="http://127.0.0.1:8002/api/v1/webhooks/hookrelay",
@@ -318,11 +327,27 @@ class DeliveryRetryCommandTests(TestCase):
         self.assertIsNone(self.delivery.next_retry_at)
         self.assertEqual(OutboxMessage.objects.count(), 0)
 
+@override_settings(
+    HOOKRELAY_WORKER_SECRET="test-worker-secret-at-least-32-characters-long"
+)
 class DeliveryResultCallbackTests(TestCase):
     def setUp(self):
         self.client = APIClient()
+        self.worker_secret = "test-worker-secret-at-least-32-characters-long"
+        self.client.credentials(
+            HTTP_X_HOOKRELAY_WORKER_SECRET=self.worker_secret
+        )
+
+        from apps.core.models import Client
+
+        tenant = Client.objects.create(
+            client_no="callback-test",
+            name="Callback Test Tenant",
+            email="callback-test@example.com",
+        )
 
         event = Event.objects.create(
+            client=tenant,
             event_type="order.created",
             payload={
                 "order_ref": "ORD-CALLBACK-TEST",
@@ -333,6 +358,7 @@ class DeliveryResultCallbackTests(TestCase):
         )
 
         endpoint = WebhookEndpoint.objects.create(
+            client=tenant,
             slug="callback-test",
             name="Callback Test",
             url="http://127.0.0.1:8002/api/v1/webhooks/hookrelay",
@@ -350,6 +376,87 @@ class DeliveryResultCallbackTests(TestCase):
         )
 
         self.url = f"/api/deliveries/{self.delivery.pk}/result/"
+
+    def test_missing_worker_secret_rejects_heartbeat_and_result(self):
+        anonymous_client = APIClient()
+
+        heartbeat_response = anonymous_client.post(
+            f"/api/deliveries/{self.delivery.pk}/heartbeat/",
+            {"claim_token": str(self.delivery.claim_token)},
+            format="json",
+        )
+        result_response = anonymous_client.post(
+            self.url, {}, format="json"
+        )
+
+        self.assertIn(heartbeat_response.status_code, (401, 403))
+        self.assertIn(result_response.status_code, (401, 403))
+        self.assertEqual(
+            DeliveryAttempt.objects.filter(delivery=self.delivery).count(), 0
+        )
+
+    def test_incorrect_worker_secret_rejects_heartbeat_and_result(self):
+        invalid_client = APIClient()
+        invalid_client.credentials(
+            HTTP_X_HOOKRELAY_WORKER_SECRET="incorrect-worker-secret-value"
+        )
+
+        heartbeat_response = invalid_client.post(
+            f"/api/deliveries/{self.delivery.pk}/heartbeat/",
+            {"claim_token": str(self.delivery.claim_token)},
+            format="json",
+        )
+        result_response = invalid_client.post(
+            self.url, {}, format="json"
+        )
+
+        self.assertIn(heartbeat_response.status_code, (401, 403))
+        self.assertIn(result_response.status_code, (401, 403))
+        self.assertEqual(
+            DeliveryAttempt.objects.filter(delivery=self.delivery).count(), 0
+        )
+
+    def test_integration_credential_alone_cannot_call_worker_callbacks(self):
+        _, token = issue_integration_credential(
+            self.delivery.event.client,
+            "callback-security-regression-test",
+        )
+
+        integration_client = APIClient()
+        integration_client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {token}"
+        )
+
+        previous_heartbeat = timezone.now() - timedelta(minutes=3)
+        Delivery.objects.filter(pk=self.delivery.pk).update(
+            worker_heartbeat_at=previous_heartbeat
+        )
+        self.delivery.refresh_from_db()
+
+        heartbeat_response = integration_client.post(
+            f"/api/deliveries/{self.delivery.pk}/heartbeat/",
+            {"claim_token": str(self.delivery.claim_token)},
+            format="json",
+        )
+        result_response = integration_client.post(
+            self.url,
+            {},
+            format="json",
+        )
+
+        self.assertIn(heartbeat_response.status_code, (401, 403))
+        self.assertIn(result_response.status_code, (401, 403))
+
+        self.delivery.refresh_from_db()
+        self.assertEqual(
+            self.delivery.worker_heartbeat_at,
+            previous_heartbeat,
+        )
+        self.assertEqual(
+            DeliveryAttempt.objects.filter(delivery=self.delivery).count(),
+            0,
+        )
+        self.assertEqual(self.delivery.status, Delivery.Status.PROCESSING)
 
     def test_heartbeat_refreshes_current_claim(self):
         before = timezone.now() - timedelta(minutes=2)
@@ -499,12 +606,23 @@ class DeliveryResultCallbackTests(TestCase):
 class ManualDeliveryRetryTests(TestCase):
     def setUp(self):
         self.client = APIClient()
+        self.tenant = Client.objects.create(
+            client_no="manual-retry-test",
+            name="Manual Retry Test Tenant",
+            email="manual-retry@example.com",
+        )
+        _, token = issue_integration_credential(
+            self.tenant, "manual-retry-test"
+        )
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
 
         event = Event.objects.create(
+            client=self.tenant,
             event_type="order.created",
             payload={"order_ref": "ORD-MANUAL-RETRY"},
         )
         endpoint = WebhookEndpoint.objects.create(
+            client=self.tenant,
             slug="manual-retry-test",
             name="Manual Retry Test",
             url="http://127.0.0.1:8002/api/v1/webhooks/hookrelay",
@@ -520,6 +638,73 @@ class ManualDeliveryRetryTests(TestCase):
             last_error="Maximum automatic attempts reached.",
         )
         self.url = f"/api/deliveries/{self.delivery.pk}/retry/"
+
+    def test_anonymous_user_cannot_list_or_retry_deliveries(self):
+        anonymous_client = APIClient()
+
+        list_response = anonymous_client.get("/api/deliveries/")
+        retry_response = anonymous_client.post(self.url, {}, format="json")
+
+        self.assertIn(list_response.status_code, (401, 403))
+        self.assertIn(retry_response.status_code, (401, 403))
+
+        self.delivery.refresh_from_db()
+        self.assertEqual(self.delivery.status, Delivery.Status.FAILED)
+        self.assertEqual(OutboxMessage.objects.count(), 0)
+
+    def test_tenant_cannot_read_or_retry_another_tenants_delivery(self):
+        other_tenant = Client.objects.create(
+            client_no="other-delivery-tenant",
+            name="Other Delivery Tenant",
+            email="other-delivery@example.com",
+        )
+        other_event = Event.objects.create(
+            client=other_tenant,
+            event_type="order.created",
+            payload={"order_ref": "ORD-OTHER-TENANT"},
+        )
+        other_endpoint = WebhookEndpoint.objects.create(
+            client=other_tenant,
+            slug="other-delivery-test",
+            name="Other Delivery Endpoint",
+            url="https://example.com/other-tenant",
+            event_types=["order.created"],
+            is_active=True,
+        )
+        other_delivery = Delivery.objects.create(
+            event=other_event,
+            endpoint=other_endpoint,
+            status=Delivery.Status.FAILED,
+            attempt_count=5,
+            max_attempts=5,
+            last_error="Tenant isolation test.",
+        )
+
+        list_response = self.client.get("/api/deliveries/")
+        detail_response = self.client.get(
+            f"/api/deliveries/{other_delivery.pk}/"
+        )
+        attempts_response = self.client.get(
+            f"/api/deliveries/{other_delivery.pk}/attempts/"
+        )
+        retry_response = self.client.post(
+            f"/api/deliveries/{other_delivery.pk}/retry/",
+            {},
+            format="json",
+        )
+
+        self.assertEqual(list_response.status_code, 200)
+        listed_ids = {item["id"] for item in list_response.data}
+        self.assertIn(self.delivery.pk, listed_ids)
+        self.assertNotIn(other_delivery.pk, listed_ids)
+
+        self.assertEqual(detail_response.status_code, 404)
+        self.assertEqual(attempts_response.status_code, 404)
+        self.assertEqual(retry_response.status_code, 404)
+
+        other_delivery.refresh_from_db()
+        self.assertEqual(other_delivery.status, Delivery.Status.FAILED)
+        self.assertEqual(OutboxMessage.objects.count(), 0)
 
     def test_failed_delivery_can_be_queued_for_manual_retry(self):
         response = self.client.post(self.url, {}, format="json")

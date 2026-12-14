@@ -1,6 +1,8 @@
 from django.test import TestCase
 from rest_framework.test import APIClient
 
+from apps.core.credentials import issue_integration_credential
+from apps.core.models import Client
 from apps.deliveries.models import Delivery, OutboxMessage
 from apps.events.models import Event
 from apps.webhooks.models import WebhookEndpoint
@@ -9,7 +11,20 @@ from apps.webhooks.models import WebhookEndpoint
 class EventOutboxTests(TestCase):
     def setUp(self):
         self.client = APIClient()
+        self.tenant = Client.objects.create(
+            client_no="event-test",
+            name="Event Test Client",
+            email="event-test@example.com",
+        )
+        _, self.token = issue_integration_credential(
+            self.tenant,
+            "Event test integration",
+        )
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {self.token}"
+        )
         self.endpoint = WebhookEndpoint.objects.create(
+            client=self.tenant,
             slug="orders-test",
             name="Orders Test Endpoint",
             url="https://example.com/webhooks/orders",
@@ -100,3 +115,80 @@ class EventOutboxTests(TestCase):
         self.assertEqual(Delivery.objects.count(), 0)
         self.assertEqual(OutboxMessage.objects.count(), 0)
         self.assertIn("no active webhook endpoint", response.data["message"])
+
+    def test_event_creation_requires_integration_credential(self):
+        unauthenticated_client = APIClient()
+
+        response = unauthenticated_client.post(
+            "/api/events/",
+            self.payload,
+            format="json",
+        )
+
+        self.assertIn(response.status_code, (401, 403))
+        self.assertEqual(Event.objects.count(), 0)
+
+    def test_idempotency_and_endpoint_selection_are_tenant_scoped(self):
+        first_response = self.client.post(
+            "/api/events/",
+            {
+                **self.payload,
+                "idempotency_key": "shared-key-001",
+            },
+            format="json",
+        )
+        self.assertEqual(first_response.status_code, 201)
+
+        other_tenant = Client.objects.create(
+            client_no="event-test-other",
+            name="Other Event Test Client",
+            email="event-test-other@example.com",
+        )
+        _, other_token = issue_integration_credential(
+            other_tenant,
+            "Other tenant integration",
+        )
+        other_endpoint = WebhookEndpoint.objects.create(
+            client=other_tenant,
+            slug="orders-test",
+            name="Other Orders Endpoint",
+            url="https://other.example.com/webhooks/orders",
+            event_types=["order.created"],
+            is_active=True,
+        )
+
+        self.client.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {other_token}"
+        )
+        second_response = self.client.post(
+            "/api/events/",
+            {
+                **self.payload,
+                "idempotency_key": "shared-key-001",
+            },
+            format="json",
+        )
+
+        self.assertEqual(second_response.status_code, 201)
+        self.assertFalse(second_response.data["idempotent_replay"])
+
+        first_event = Event.objects.get(client=self.tenant)
+        second_event = Event.objects.get(client=other_tenant)
+
+        self.assertNotEqual(first_event.pk, second_event.pk)
+        self.assertEqual(
+            Delivery.objects.filter(event=first_event).count(),
+            1,
+        )
+        self.assertEqual(
+            Delivery.objects.filter(event=second_event).count(),
+            1,
+        )
+        self.assertEqual(
+            Delivery.objects.get(event=first_event).endpoint_id,
+            self.endpoint.pk,
+        )
+        self.assertEqual(
+            Delivery.objects.get(event=second_event).endpoint_id,
+            other_endpoint.pk,
+        )
