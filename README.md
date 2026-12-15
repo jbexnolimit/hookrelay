@@ -593,3 +593,45 @@ Also confirm that the Django API is running and accessible at `http://127.0.0.1:
 - PostgreSQL and Kafka data are persisted using Docker named volumes.
 - The retry scheduler runs separately from the Django API and Rust worker; it also dispatches pending outbox entries.
 - Local development configuration is intended for testing and development, not production deployment.
+
+## Multi-tenant workspaces and platform administration
+
+HookRelay separates human identity from tenant membership. Human requests are
+authenticated against Gatekeeper, and active `ClientMembership` records determine
+which client workspaces the user may access. A user may belong to multiple clients.
+When a user has more than one active membership, select a workspace in the dashboard;
+requests use `X-HookRelay-Client` as a selector, which must match an active membership.
+The header alone never grants access.
+
+The authenticated membership endpoint is:
+
+- `GET /api/clients/me/` — list the caller's active memberships and active clients.
+
+Platform administration endpoints require a Gatekeeper bearer token with the
+`hookrelay.platform_admin` permission:
+
+- `GET, POST /api/platform/clients/`
+- `GET, PATCH /api/platform/clients/<client-uuid>/`
+- `GET, POST /api/platform/clients/<client-uuid>/memberships/`
+- `PATCH /api/platform/clients/<client-uuid>/memberships/<membership-id>/`
+- `GET, POST /api/platform/clients/<client-uuid>/credentials/`
+- `POST /api/platform/clients/<client-uuid>/credentials/<credential-uuid>/revoke/`
+
+Membership roles are `admin`, `operator`, and `viewer`. Membership creation accepts
+an existing Gatekeeper user's UUID; account registration remains a Gatekeeper
+responsibility. Platform credential listing returns metadata only. Creating a
+credential returns its plaintext token once; the caller must store it securely.
+Revocation disables the credential.
+
+### Migration and rollout notes
+
+The core migration `0003_multiclient_membership` removes global uniqueness from
+`gatekeeper_user_id` and adds uniqueness for the `(client, gatekeeper_user_id)` pair.
+Review the target database and existing data before applying it. The Gatekeeper
+permission seed migration is documented in the Gatekeeper README. Creating migration
+files does not apply them; database migrations require an explicitly approved
+operation against a named target database.
+
+The platform API fails closed if Gatekeeper cannot validate the bearer token or
+permission. Do not expose `GATEKEEPER_URL`, database credentials, or machine tokens
+to browser code.

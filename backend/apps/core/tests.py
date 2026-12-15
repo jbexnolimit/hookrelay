@@ -13,6 +13,7 @@ from rest_framework.request import Request
 from rest_framework.test import APIRequestFactory
 
 from apps.core.authentication import (
+    GatekeeperPlatformAdminAuthentication,
     GatekeeperUnavailable,
     GatekeeperUserAuthentication,
     IntegrationCredentialAuthentication,
@@ -128,10 +129,12 @@ class GatekeeperUserAuthenticationTests(TestCase):
             role=ClientMembership.Role.VIEWER,
         )
 
-    def make_request(self, token=None):
+    def make_request(self, token=None, selected_client=None):
         headers = {}
         if token is not None:
             headers["HTTP_AUTHORIZATION"] = f"Bearer {token}"
+        if selected_client is not None:
+            headers["HTTP_X_HOOKRELAY_CLIENT"] = str(selected_client)
         raw_request = self.factory.get("/api/events/", **headers)
         return Request(raw_request)
 
@@ -174,6 +177,85 @@ class GatekeeperUserAuthenticationTests(TestCase):
             f"Bearer {self.token}",
         )
         self.assertEqual(mocked_urlopen.call_args.kwargs["timeout"], 2)
+
+    @override_settings(GATEKEEPER_URL="http://127.0.0.1:8003")
+    def test_multiple_memberships_require_explicit_client_selection(self):
+        second_client = Client.objects.create(
+            client_no="gatekeeper-auth-second",
+            name="Second Client",
+            email="second-client@example.com",
+        )
+        ClientMembership.objects.create(
+            client=second_client,
+            gatekeeper_user_id=self.user_id,
+            role=ClientMembership.Role.VIEWER,
+        )
+        self.mock_gatekeeper_identity()
+
+        with self.assertRaisesMessage(
+            PermissionDenied,
+            "Select a HookRelay client",
+        ):
+            self.authentication.authenticate(self.make_request(self.token))
+
+    @override_settings(GATEKEEPER_URL="http://127.0.0.1:8003")
+    def test_selected_client_resolves_matching_membership(self):
+        second_client = Client.objects.create(
+            client_no="gatekeeper-auth-selected",
+            name="Selected Client",
+            email="selected-client@example.com",
+        )
+        second_membership = ClientMembership.objects.create(
+            client=second_client,
+            gatekeeper_user_id=self.user_id,
+            role=ClientMembership.Role.OPERATOR,
+        )
+        self.mock_gatekeeper_identity()
+
+        user, membership = self.authentication.authenticate(
+            self.make_request(self.token, selected_client=second_client.pk)
+        )
+
+        self.assertEqual(user.id, self.user_id)
+        self.assertEqual(membership.pk, second_membership.pk)
+        self.assertEqual(membership.client_id, second_client.pk)
+
+    @override_settings(GATEKEEPER_URL="http://127.0.0.1:8003")
+    def test_user_cannot_select_a_client_without_membership(self):
+        other_client = Client.objects.create(
+            client_no="gatekeeper-auth-other",
+            name="Other Client",
+            email="other-client@example.com",
+        )
+        self.mock_gatekeeper_identity()
+
+        with self.assertRaises(PermissionDenied):
+            self.authentication.authenticate(
+                self.make_request(self.token, selected_client=other_client.pk)
+            )
+
+    @override_settings(GATEKEEPER_URL="http://127.0.0.1:8003")
+    def test_invalid_client_selection_is_denied(self):
+        self.mock_gatekeeper_identity()
+
+        with self.assertRaisesMessage(
+            PermissionDenied,
+            "Invalid HookRelay client selection",
+        ):
+            self.authentication.authenticate(
+                self.make_request(self.token, selected_client="not-a-uuid")
+            )
+
+    @override_settings(GATEKEEPER_URL="http://127.0.0.1:8003")
+    def test_platform_admin_authentication_does_not_require_membership(self):
+        authentication = GatekeeperPlatformAdminAuthentication()
+        identity_id = uuid.uuid4()
+        self.mock_gatekeeper_identity(user_id=identity_id)
+
+        user, token = authentication.authenticate(self.make_request(self.token))
+
+        self.assertEqual(user.id, identity_id)
+        self.assertEqual(token, self.token)
 
     @override_settings(GATEKEEPER_URL="http://127.0.0.1:8003")
     def test_inactive_gatekeeper_user_is_rejected(self):
@@ -250,3 +332,191 @@ class GatekeeperUserAuthenticationTests(TestCase):
         self.assertIsNone(
             self.authentication.authenticate(self.make_request())
         )
+
+class GatekeeperPermissionClientTests(TestCase):
+    user_id = "11111111-1111-4111-8111-111111111111"
+
+    @override_settings(GATEKEEPER_URL="http://127.0.0.1:8003")
+    def test_explicit_permission_grant_returns_true(self):
+        from apps.core.authentication import check_gatekeeper_permission
+
+        with patch("apps.core.authentication.urlopen") as mocked:
+            response = mocked.return_value.__enter__.return_value
+            response.status = 200
+            response.read.return_value = json.dumps({
+                "allowed": True,
+                "permission": "hookrelay.platform_admin",
+                "user_id": self.user_id,
+            }).encode()
+
+            allowed = check_gatekeeper_permission(
+                "test-access-token",
+                "hookrelay.platform_admin",
+                self.user_id,
+            )
+
+        self.assertTrue(allowed)
+        req = mocked.call_args.args[0]
+        self.assertEqual(
+            req.full_url,
+            "http://127.0.0.1:8003/api/auth/authorize",
+        )
+        self.assertEqual(req.get_method(), "POST")
+        self.assertEqual(
+            json.loads(req.data),
+            {"permission": "hookrelay.platform_admin"},
+        )
+        self.assertEqual(
+            req.get_header("Authorization"),
+            "Bearer test-access-token",
+        )
+        self.assertEqual(mocked.call_args.kwargs["timeout"], 2)
+
+    @override_settings(GATEKEEPER_URL="http://127.0.0.1:8003")
+    def test_permission_denial_returns_false(self):
+        from apps.core.authentication import check_gatekeeper_permission
+
+        with patch(
+            "apps.core.authentication.urlopen",
+            side_effect=HTTPError(
+                "http://127.0.0.1:8003/api/auth/authorize",
+                403,
+                "Forbidden",
+                {},
+                None,
+            ),
+        ):
+            self.assertFalse(
+                check_gatekeeper_permission(
+                    "test-access-token",
+                    "hookrelay.platform_admin",
+                    self.user_id,
+                )
+            )
+
+    @override_settings(GATEKEEPER_URL="http://127.0.0.1:8003")
+    def test_http_200_explicit_permission_denial_returns_false(self):
+        from apps.core.authentication import check_gatekeeper_permission
+
+        with patch("apps.core.authentication.urlopen") as mocked:
+            response = mocked.return_value.__enter__.return_value
+            response.status = 200
+            response.read.return_value = json.dumps({
+                "allowed": False,
+                "permission": "hookrelay.platform_admin",
+                "user_id": self.user_id,
+            }).encode()
+
+            allowed = check_gatekeeper_permission(
+                "test-access-token",
+                "hookrelay.platform_admin",
+                self.user_id,
+            )
+
+        self.assertFalse(allowed)
+
+    @override_settings(GATEKEEPER_URL="http://127.0.0.1:8003")
+    def test_invalid_token_is_rejected(self):
+        from apps.core.authentication import check_gatekeeper_permission
+
+        with patch(
+            "apps.core.authentication.urlopen",
+            side_effect=HTTPError(
+                "http://127.0.0.1:8003/api/auth/authorize",
+                401,
+                "Unauthorized",
+                {},
+                None,
+            ),
+        ):
+            with self.assertRaises(AuthenticationFailed):
+                check_gatekeeper_permission(
+                    "invalid-token",
+                    "hookrelay.platform_admin",
+                    self.user_id,
+                )
+
+    @override_settings(GATEKEEPER_URL="http://127.0.0.1:8003")
+    def test_gatekeeper_outage_fails_closed(self):
+        from apps.core.authentication import check_gatekeeper_permission
+
+        with patch(
+            "apps.core.authentication.urlopen",
+            side_effect=URLError("connection unavailable"),
+        ):
+            with self.assertRaises(GatekeeperUnavailable):
+                check_gatekeeper_permission(
+                    "test-access-token",
+                    "hookrelay.platform_admin",
+                    self.user_id,
+                )
+
+    @override_settings(GATEKEEPER_URL="")
+    def test_missing_gatekeeper_url_fails_closed(self):
+        from apps.core.authentication import check_gatekeeper_permission
+
+        with self.assertRaises(GatekeeperUnavailable):
+            check_gatekeeper_permission(
+                "test-access-token",
+                "hookrelay.platform_admin",
+                self.user_id,
+            )
+
+    @override_settings(GATEKEEPER_URL="http://127.0.0.1:8003")
+    def test_unexpected_success_payload_fails_closed(self):
+        from apps.core.authentication import check_gatekeeper_permission
+
+        with patch("apps.core.authentication.urlopen") as mocked:
+            response = mocked.return_value.__enter__.return_value
+            response.status = 200
+            response.read.return_value = json.dumps({
+                "allowed": True,
+                "permission": "some.other.permission",
+                "user_id": self.user_id,
+            }).encode()
+
+            with self.assertRaises(GatekeeperUnavailable):
+                check_gatekeeper_permission(
+                    "test-access-token",
+                    "hookrelay.platform_admin",
+                    self.user_id,
+                )
+
+    @override_settings(GATEKEEPER_URL="http://127.0.0.1:8003")
+    def test_grant_for_different_user_fails_closed(self):
+        from apps.core.authentication import (
+            GatekeeperUnavailable,
+            check_gatekeeper_permission,
+        )
+
+        with patch("apps.core.authentication.urlopen") as mocked:
+            response = mocked.return_value.__enter__.return_value
+            response.status = 200
+            response.read.return_value = json.dumps({
+                "allowed": True,
+                "permission": "hookrelay.platform_admin",
+                "user_id": "22222222-2222-4222-8222-222222222222",
+            }).encode()
+
+            with self.assertRaises(GatekeeperUnavailable):
+                check_gatekeeper_permission(
+                    "test-access-token",
+                    "hookrelay.platform_admin",
+                    self.user_id,
+                )
+
+    @override_settings(GATEKEEPER_URL="http://127.0.0.1:8003")
+    def test_malformed_response_fails_closed(self):
+        from apps.core.authentication import check_gatekeeper_permission
+
+        with patch("apps.core.authentication.urlopen") as mocked:
+            response = mocked.return_value.__enter__.return_value
+            response.status = 200
+            response.read.return_value = b"not-json"
+
+            with self.assertRaises(GatekeeperUnavailable):
+                check_gatekeeper_permission(
+                    "test-access-token",
+                    "hookrelay.platform_admin",
+                    self.user_id,
+                )

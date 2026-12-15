@@ -128,6 +128,34 @@ class EventOutboxTests(TestCase):
         self.assertIn(response.status_code, (401, 403))
         self.assertEqual(Event.objects.count(), 0)
 
+    def test_tenant_cannot_retrieve_another_tenants_event_or_deliveries(self):
+        other_tenant = Client.objects.create(
+            client_no="event-read-other",
+            name="Other Event Read Tenant",
+            email="other-event-read@example.com",
+        )
+        other_event = Event.objects.create(
+            client=other_tenant,
+            event_type="order.created",
+            payload={"private_order_id": "OTHER-TENANT-ORDER"},
+        )
+
+        detail_response = self.client.get(
+            f"/api/events/{other_event.pk}/"
+        )
+        deliveries_response = self.client.get(
+            f"/api/events/{other_event.pk}/deliveries/"
+        )
+
+        self.assertEqual(detail_response.status_code, 404)
+        self.assertEqual(deliveries_response.status_code, 404)
+        self.assertTrue(
+            Event.objects.filter(
+                pk=other_event.pk,
+                client=other_tenant,
+            ).exists()
+        )
+
     def test_idempotency_and_endpoint_selection_are_tenant_scoped(self):
         first_response = self.client.post(
             "/api/events/",

@@ -7,6 +7,8 @@ from apps.core.views import HealthCheckView
 urlpatterns = [
     path("admin/", admin.site.urls),
     path("api/health/", HealthCheckView.as_view(), name="health-check"),
+    path("api/platform/", include("apps.core.platform_urls")),
+    path("api/clients/", include("apps.core.client_urls")),
     # Each app URL module registers its own prefix (webhooks/, events/, deliveries/).
     path("api/", include("apps.webhooks.urls")),
     path("api/", include("apps.events.urls")),

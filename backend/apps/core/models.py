@@ -38,7 +38,7 @@ class ClientMembership(models.Model):
         on_delete=models.CASCADE,
         related_name="memberships",
     )
-    gatekeeper_user_id = models.UUIDField(unique=True)
+    gatekeeper_user_id = models.UUIDField()
     role = models.CharField(
         max_length=20,
         choices=Role.choices,
@@ -50,6 +50,12 @@ class ClientMembership(models.Model):
 
     class Meta:
         ordering = ["client__name", "gatekeeper_user_id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["client", "gatekeeper_user_id"],
+                name="uniq_client_gatekeeper_user",
+            ),
+        ]
         indexes = [
             models.Index(
                 fields=["client", "is_active"],

@@ -91,6 +91,75 @@ class GatekeeperUnavailable(APIException):
     default_code = "gatekeeper_unavailable"
 
 
+def check_gatekeeper_permission(token, permission, expected_user_id):
+    """Return whether Gatekeeper grants a permission; fail closed on errors."""
+    base_url = getattr(settings, "GATEKEEPER_URL", "").rstrip("/")
+    if not base_url:
+        raise GatekeeperUnavailable()
+
+    body = json.dumps({"permission": permission}).encode("utf-8")
+    req = Request(
+        f"{base_url}/api/auth/authorize",
+        data=body,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+
+    try:
+        with urlopen(req, timeout=2) as response:
+            status_code = response.status
+            payload = response.read(65536)
+    except HTTPError as exc:
+        if exc.code == 401:
+            raise AuthenticationFailed(
+                "Invalid or expired user token."
+            ) from None
+        if exc.code == 403:
+            return False
+        raise GatekeeperUnavailable() from None
+    except (URLError, TimeoutError, OSError):
+        raise GatekeeperUnavailable() from None
+
+    if status_code == 401:
+        raise AuthenticationFailed("Invalid or expired user token.")
+    if status_code == 403:
+        return False
+    if status_code != 200:
+        raise GatekeeperUnavailable()
+
+    try:
+        result = json.loads(payload)
+    except (ValueError, TypeError, UnicodeDecodeError):
+        raise GatekeeperUnavailable() from None
+
+    if not isinstance(result, dict):
+        raise GatekeeperUnavailable()
+
+    # Bind the grant to both the requested permission and authenticated user.
+    try:
+        response_user_id = uuid.UUID(str(result["user_id"]))
+        authenticated_user_id = uuid.UUID(str(expected_user_id))
+    except (ValueError, TypeError, KeyError, AttributeError):
+        raise GatekeeperUnavailable() from None
+
+    if (
+        result.get("permission") != permission
+        or response_user_id != authenticated_user_id
+    ):
+        raise GatekeeperUnavailable()
+
+    if result.get("allowed") is True:
+        return True
+    if result.get("allowed") is False:
+        return False
+
+    raise GatekeeperUnavailable()
+
+
 @dataclass(frozen=True)
 class GatekeeperUser:
     id: uuid.UUID
@@ -109,16 +178,15 @@ class GatekeeperUser:
 
 
 class GatekeeperUserAuthentication(BaseAuthentication):
-    """Validate human bearer tokens through Gatekeeper's /api/auth/me."""
+    """Authenticate a Gatekeeper user and resolve their client membership."""
 
     timeout_seconds = 2
     keyword = b"bearer"
 
-    def authenticate(self, request):
+    def _authenticate_identity(self, request):
         auth = get_authorization_header(request).split()
         if not auth:
             return None
-
         if auth[0].lower() != self.keyword:
             return None
         if len(auth) != 2:
@@ -127,7 +195,7 @@ class GatekeeperUserAuthentication(BaseAuthentication):
         try:
             token = auth[1].decode("ascii")
         except UnicodeDecodeError:
-            raise AuthenticationFailed("Invalid bearer token.")
+            raise AuthenticationFailed("Invalid bearer token.") from None
 
         # Leave machine credentials to IntegrationCredentialAuthentication.
         if token.startswith(IntegrationCredentialAuthentication.token_prefix):
@@ -145,7 +213,6 @@ class GatekeeperUserAuthentication(BaseAuthentication):
             },
             method="GET",
         )
-
         try:
             with urlopen(req, timeout=self.timeout_seconds) as response:
                 status_code = response.status
@@ -166,6 +233,8 @@ class GatekeeperUserAuthentication(BaseAuthentication):
 
         try:
             identity = json.loads(payload)
+            if not isinstance(identity, dict):
+                raise ValueError("Invalid identity response.")
             user_id = uuid.UUID(str(identity["id"]))
             email = str(identity["email"])
             active = identity["is_active"]
@@ -175,26 +244,90 @@ class GatekeeperUserAuthentication(BaseAuthentication):
         if active is not True:
             raise AuthenticationFailed("User account is inactive.")
 
+        return GatekeeperUser(id=user_id, email=email), token
+
+    def authenticate(self, request):
+        result = self._authenticate_identity(request)
+        if result is None:
+            return None
+
+        user, _token = result
         from apps.core.models import ClientMembership
 
-        try:
-            membership = (
-                ClientMembership.objects.select_related("client")
-                .get(
-                    gatekeeper_user_id=user_id,
-                    is_active=True,
-                    client__is_active=True,
-                )
-            )
-        except ClientMembership.DoesNotExist:
+        memberships = ClientMembership.objects.filter(
+            gatekeeper_user_id=user.id,
+            is_active=True,
+            client__is_active=True,
+        ).select_related("client")
+
+        selected_client = request.headers.get("X-HookRelay-Client")
+        if selected_client is not None:
+            try:
+                selected_client_id = uuid.UUID(selected_client)
+            except (ValueError, TypeError, AttributeError):
+                raise PermissionDenied(
+                    "Invalid HookRelay client selection."
+                ) from None
+
+            try:
+                membership = memberships.get(client_id=selected_client_id)
+            except ClientMembership.DoesNotExist:
+                raise PermissionDenied(
+                    "You do not have an active membership for the selected client."
+                ) from None
+
+            return user, membership
+
+        active_memberships = list(memberships[:2])
+        if not active_memberships:
             raise PermissionDenied(
                 "No active HookRelay client membership is assigned to this user."
             )
+        if len(active_memberships) > 1:
+            raise PermissionDenied(
+                "Select a HookRelay client using the X-HookRelay-Client header."
+            )
 
-        return GatekeeperUser(id=user_id, email=email), membership
+        return user, active_memberships[0]
 
     def authenticate_header(self, request):
         return "Bearer"
+
+
+class GatekeeperIdentityAuthentication(GatekeeperUserAuthentication):
+    """Authenticate a Gatekeeper identity without resolving a tenant."""
+
+    def authenticate(self, request):
+        return self._authenticate_identity(request)
+
+
+class GatekeeperPlatformAdminAuthentication(GatekeeperUserAuthentication):
+    """Authenticate a Gatekeeper identity without requiring client membership."""
+
+    def authenticate(self, request):
+        result = self._authenticate_identity(request)
+        if result is None:
+            return None
+        user, token = result
+        return user, token
+
+
+class HasPlatformAdminAccess(BasePermission):
+    """Require Gatekeeper's reserved platform-admin permission."""
+
+    message = "Platform administrator permission is required."
+
+    def has_permission(self, request, view):
+        if not isinstance(request.user, GatekeeperUser):
+            return False
+        if not isinstance(request.auth, str):
+            return False
+
+        return check_gatekeeper_permission(
+            request.auth,
+            "hookrelay.platform_admin",
+            request.user.id,
+        )
 
 
 class HasClientAccess(BasePermission):

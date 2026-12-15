@@ -114,6 +114,45 @@ class WebhookEndpointURLValidationTests(TestCase):
         )
         self.assertEqual(foreign_detail.status_code, 404)
 
+    def test_tenant_cannot_update_or_delete_another_tenants_endpoint(self):
+        other_tenant = Client.objects.create(
+            client_no="webhook-write-other",
+            name="Other Webhook Write Tenant",
+            email="other-webhook-write@example.com",
+        )
+        other_endpoint = WebhookEndpoint.objects.create(
+            client=other_tenant,
+            slug="foreign-write-endpoint",
+            name="Foreign Endpoint",
+            url="https://other.example.com/original",
+            event_types=["order.created"],
+        )
+
+        patch_response = self.client.patch(
+            f"/api/webhooks/{other_endpoint.pk}/",
+            {"name": "Unauthorized rename"},
+            format="json",
+        )
+        self.assertEqual(patch_response.status_code, 404)
+
+        delete_response = self.client.delete(
+            f"/api/webhooks/{other_endpoint.pk}/"
+        )
+        self.assertEqual(delete_response.status_code, 404)
+
+        other_endpoint.refresh_from_db()
+        self.assertEqual(other_endpoint.name, "Foreign Endpoint")
+        self.assertEqual(
+            other_endpoint.url,
+            "https://other.example.com/original",
+        )
+        self.assertTrue(
+            WebhookEndpoint.objects.filter(
+                pk=other_endpoint.pk,
+                client=other_tenant,
+            ).exists()
+        )
+
     def test_created_endpoint_is_owned_by_authenticated_tenant(self):
         response = self.client.post(
             "/api/webhooks/",
