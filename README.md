@@ -298,6 +298,76 @@ if the worker or network fails before the result is recorded. Each reported
 delivery attempt has its own `attempt_id`; this is distinct from the stable
 idempotency key for the logical delivery.
 
+### Webhook signature verification
+
+HookRelay signs outgoing webhook requests with HMAC-SHA256. Receivers should
+verify the signature before processing the event or performing business
+side effects.
+
+Each signed request includes these headers:
+
+- `X-HookRelay-Timestamp`: Unix timestamp in seconds.
+- `X-HookRelay-Delivery`: the logical delivery ID.
+- `X-HookRelay-Signature`: `v1=` followed by the lowercase hexadecimal
+  HMAC-SHA256 digest.
+- `Idempotency-Key`: `hookrelay-delivery-{delivery_id}`.
+
+The signature input is the timestamp, a period, the delivery ID, another
+period, and the exact raw HTTP request body:
+
+```text
+timestamp + "." + delivery_id + "." + raw_request_body
+```
+
+The HMAC key is the endpoint's signing secret. The body must be the exact
+received bytes; do not parse and re-serialize JSON before verification.
+Compute HMAC-SHA256 over the complete input and compare the resulting
+lowercase hexadecimal digest with the digest after the `v1=` prefix using a
+constant-time comparison. Reject missing or malformed headers and invalid
+signatures.
+
+Receivers should also enforce a short timestamp tolerance (for example,
+five minutes, accounting for clock skew) and durably deduplicate requests
+using the delivery ID or `Idempotency-Key`. Perform deduplication atomically
+with the business operation. Signature verification alone does not prevent
+replay within the accepted timestamp window, and timestamps do not replace
+durable idempotency.
+
+#### Signing-secret lifecycle
+
+When an endpoint is created through `POST /api/webhooks/`, its plaintext
+`signing_secret` is returned in that creation response. Store it securely at
+the receiver immediately: normal endpoint list and detail responses do not
+return it again. The endpoint stores encrypted secret material rather than
+the plaintext value.
+
+To rotate a secret, use the authenticated endpoint action
+`POST /api/webhooks/{id}/rotate-signing-secret/`. The new plaintext secret is
+returned in that response only. Rotation immediately invalidates the previous
+secret, so coordinate the receiver update to avoid failed deliveries.
+
+Configure `HOOKRELAY_ENDPOINT_ENCRYPTION_KEY` in the Django backend's
+environment using a valid Fernet key. Generate it with
+`cryptography.fernet.Fernet.generate_key()` in a secure environment; do not
+print it in logs, commit it, or share it. Keep the same key across restarts
+and deployments, and maintain a secure backup. Losing or changing the key
+without a planned re-encryption procedure makes existing encrypted secrets
+unreadable.
+
+**Deployment warning:** the signing-secret migration gives existing endpoints
+an empty signing-secret field. The worker fails closed and will not send an
+unsigned webhook when it cannot retrieve a signing secret. Before enabling
+the updated worker, plan how to provision signing secrets for existing
+endpoints and securely deliver those secrets to their receivers. Apply the
+migration to the intended database during a controlled deployment; do not
+assume existing endpoints are ready for signed delivery merely because the
+migration succeeds.
+
+Treat both `HOOKRELAY_WORKER_SECRET` and the endpoint encryption key as
+sensitive credentials. Configure them securely in the API and worker
+environments as applicable, and rotate any credential that may have been
+exposed.
+
 ### Delivery processing timeout
 
 The Rust worker bounds each delivery-processing operation with `DELIVERY_PROCESSING_TIMEOUT_SECONDS`, which defaults to `240` seconds. The worker configures Kafka's `max.poll.interval.ms` to `300000` milliseconds (5 minutes), so the processing timeout is shorter than the consumer's maximum poll interval under the default configuration.

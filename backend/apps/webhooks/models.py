@@ -12,6 +12,7 @@ class WebhookEndpoint(models.Model):
     url = models.URLField(max_length=1000)
     event_types = models.JSONField(default=list)
     is_active = models.BooleanField(default=True)
+    signing_secret_encrypted = models.TextField(blank=True, default="")
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

@@ -3,10 +3,12 @@ use crate::heartbeat::wait_for_active_claim;
 use crate::models::{DeliveryResult, DeliveryTask};
 
 use anyhow::{Context, Result, bail};
+use hmac::{Hmac, Mac};
 use reqwest::{Client, Response, Url, redirect::Policy};
 use serde_json::json;
+use sha2::Sha256;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::lookup_host;
 use tokio::time::sleep;
 use tracing::{info, warn};
@@ -45,6 +47,51 @@ async fn read_bounded_response_body(mut response: Response) -> String {
 
 fn delivery_idempotency_key(delivery_id: i64) -> String {
     format!("hookrelay-delivery-{delivery_id}")
+}
+
+fn webhook_signature(
+    secret: &str,
+    timestamp: &str,
+    delivery_id: i64,
+    body: &[u8],
+) -> Result<String> {
+    let message = format!("{timestamp}.{delivery_id}.");
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).context("Invalid webhook signing key")?;
+    mac.update(message.as_bytes());
+    mac.update(body);
+    Ok(format!("v1={}", hex::encode(mac.finalize().into_bytes())))
+}
+
+async fn fetch_signing_secret(
+    client: &Client,
+    config: &Config,
+    task: &DeliveryTask,
+) -> Result<String> {
+    let url = format!(
+        "{}/api/deliveries/{}/signing-secret/",
+        config.django_api_base_url.trim_end_matches('/'),
+        task.delivery_id,
+    );
+    let response = client
+        .post(url)
+        .header("X-HookRelay-Worker-Secret", &config.worker_secret)
+        .json(&json!({"claim_token": task.claim_token}))
+        .send()
+        .await
+        .context("Failed to retrieve webhook signing secret")?
+        .error_for_status()
+        .context("Webhook signing secret request was rejected")?;
+
+    let data: serde_json::Value = response
+        .json()
+        .await
+        .context("Invalid signing-secret API response")?;
+    data.get("signing_secret")
+        .and_then(serde_json::Value::as_str)
+        .filter(|secret| !secret.is_empty())
+        .map(str::to_owned)
+        .context("Signing-secret API response did not contain a secret")
 }
 
 // Conservative IPv4 policy: reject private, local, shared, documentation,
@@ -188,27 +235,42 @@ async fn process_delivery_with_policy(
     }
 
     let started = Instant::now();
-    let event_body = json!({
+    let event_body = serde_json::to_vec(&json!({
         "event_id": task.event_id,
         "event_type": &task.event_type,
         "payload": &task.payload,
-    });
+    }))
+    .context("Failed to serialize webhook payload")?;
 
     let attempt_id = uuid::Uuid::new_v4();
     let idempotency_key = delivery_idempotency_key(task.delivery_id);
 
-    let result = match build_webhook_client(
-        &task.webhook_url,
-        config.http_timeout_seconds,
-        allow_private_destinations,
-    )
-    .await
-    {
-        Ok(webhook_client) => {
+    let result = match (
+        fetch_signing_secret(client, config, task).await,
+        build_webhook_client(
+            &task.webhook_url,
+            config.http_timeout_seconds,
+            allow_private_destinations,
+        )
+        .await,
+    ) {
+        (Ok(signing_secret), Ok(webhook_client)) => {
+            let timestamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .context("System clock is before Unix epoch")?
+                .as_secs()
+                .to_string();
+            let signature =
+                webhook_signature(&signing_secret, &timestamp, task.delivery_id, &event_body)?;
+
             match webhook_client
                 .post(&task.webhook_url)
+                .header("Content-Type", "application/json")
                 .header("Idempotency-Key", &idempotency_key)
-                .json(&event_body)
+                .header("X-HookRelay-Timestamp", &timestamp)
+                .header("X-HookRelay-Signature", signature)
+                .header("X-HookRelay-Delivery", task.delivery_id.to_string())
+                .body(event_body)
                 .send()
                 .await
             {
@@ -242,7 +304,16 @@ async fn process_delivery_with_policy(
                 },
             }
         }
-        Err(error) => DeliveryResult {
+        (Err(error), _) => DeliveryResult {
+            attempt_id,
+            claim_token: task.claim_token,
+            success: false,
+            http_status_code: None,
+            response_time_ms: started.elapsed().as_millis() as u64,
+            response_body: String::new(),
+            error_message: format!("Webhook signing-secret retrieval failed: {error:#}"),
+        },
+        (_, Err(error)) => DeliveryResult {
             attempt_id,
             claim_token: task.claim_token,
             success: false,

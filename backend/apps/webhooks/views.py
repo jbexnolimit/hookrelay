@@ -1,5 +1,8 @@
-from rest_framework import viewsets
+from django.db import transaction
+from rest_framework import status, viewsets
+from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
+from rest_framework.response import Response
 
 from apps.core.authentication import (
     GatekeeperUserAuthentication,
@@ -10,6 +13,7 @@ from apps.core.authentication import (
 
 from .models import WebhookEndpoint
 from .serializers import WebhookEndpointSerializer
+from .signing import encrypt_signing_secret, generate_signing_secret
 
 
 class WebhookEndpointViewSet(viewsets.ModelViewSet):
@@ -40,5 +44,47 @@ class WebhookEndpointViewSet(viewsets.ModelViewSet):
 
         return queryset
 
-    def perform_create(self, serializer):
-        serializer.save(client=self.request.auth.client)
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        signing_secret = generate_signing_secret()
+        endpoint = serializer.save(
+            client=request.auth.client,
+            signing_secret_encrypted=encrypt_signing_secret(signing_secret),
+        )
+
+        headers = self.get_success_headers(serializer.data)
+        response_data = dict(self.get_serializer(endpoint).data)
+        response_data["signing_secret"] = signing_secret
+        return Response(
+            response_data,
+            status=status.HTTP_201_CREATED,
+            headers=headers,
+        )
+
+    @action(detail=True, methods=["post"], url_path="rotate-signing-secret")
+    def rotate_signing_secret(self, request, pk=None):
+        """Replace an endpoint secret; return the new value only once."""
+        endpoint = self.get_object()
+        signing_secret = generate_signing_secret()
+
+        with transaction.atomic():
+            endpoint = WebhookEndpoint.objects.select_for_update().get(
+                pk=endpoint.pk,
+                client=request.auth.client,
+            )
+            endpoint.signing_secret_encrypted = encrypt_signing_secret(signing_secret)
+            endpoint.save(update_fields=["signing_secret_encrypted", "updated_at"])
+
+        return Response(
+            {
+                "id": endpoint.pk,
+                "signing_secret": signing_secret,
+                "message": (
+                    "Signing secret rotated. Update the receiver immediately; "
+                    "the previous secret is no longer valid."
+                ),
+            },
+            status=status.HTTP_200_OK,
+        )

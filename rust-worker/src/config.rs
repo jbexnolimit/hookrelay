@@ -1,5 +1,7 @@
 use anyhow::{Context, Result};
+use reqwest::Url;
 use std::env;
+use std::net::IpAddr;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -42,12 +44,33 @@ impl Config {
             anyhow::bail!("DELIVERY_PROCESSING_TIMEOUT_SECONDS must be greater than zero");
         }
 
+        let django_api_base_url = env_or("DJANGO_API_BASE_URL", "http://127.0.0.1:8001");
+        let api_url = Url::parse(&django_api_base_url)
+            .context("DJANGO_API_BASE_URL must be a valid absolute URL")?;
+        if !matches!(api_url.scheme(), "http" | "https")
+            || api_url.host_str().is_none()
+            || !api_url.username().is_empty()
+            || api_url.password().is_some()
+        {
+            anyhow::bail!(
+                "DJANGO_API_BASE_URL must be an HTTP(S) URL without embedded credentials"
+            );
+        }
+
+        let host = api_url.host_str().unwrap_or_default();
+        let local_http_allowed = host.eq_ignore_ascii_case("localhost")
+            || host.eq_ignore_ascii_case("localhost.")
+            || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        if api_url.scheme() != "https" && !local_http_allowed {
+            anyhow::bail!("DJANGO_API_BASE_URL must use HTTPS outside loopback development");
+        }
+
         Ok(Self {
             kafka_brokers: env_or("KAFKA_BROKERS", "127.0.0.1:9092"),
             kafka_topic: env_or("KAFKA_TOPIC", "hookrelay.delivery-tasks"),
             kafka_dlq_topic: env_or("KAFKA_DLQ_TOPIC", "hookrelay.delivery-tasks.dlq"),
             kafka_group_id: env_or("KAFKA_GROUP_ID", "hookrelay-rust-worker"),
-            django_api_base_url: env_or("DJANGO_API_BASE_URL", "http://127.0.0.1:8001"),
+            django_api_base_url,
             worker_secret,
             http_timeout_seconds,
             delivery_processing_timeout_seconds,

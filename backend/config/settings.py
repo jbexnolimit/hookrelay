@@ -30,6 +30,9 @@ def _env_bool(name, default):
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 DEBUG = _env_bool("DJANGO_DEBUG", False)
+HOOKRELAY_ENDPOINT_ENCRYPTION_KEY = os.getenv(
+    "HOOKRELAY_ENDPOINT_ENCRYPTION_KEY", ""
+).strip()
 SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "").strip()
 if not SECRET_KEY:
     raise ImproperlyConfigured("DJANGO_SECRET_KEY must be configured.")

@@ -1,10 +1,12 @@
-from django.test import TestCase
+from django.test import TestCase, override_settings
+from cryptography.fernet import Fernet
 
 from apps.core.credentials import issue_integration_credential
 from apps.core.models import Client
 from rest_framework.test import APIClient
 
 from apps.webhooks.models import WebhookEndpoint
+from apps.webhooks.signing import decrypt_signing_secret
 
 
 class WebhookEndpointURLValidationTests(TestCase):
@@ -37,6 +39,7 @@ class WebhookEndpointURLValidationTests(TestCase):
         self.assertEqual(response.status_code, 201)
         self.assertEqual(WebhookEndpoint.objects.count(), 1)
 
+    @override_settings(DEBUG=True)
     def test_accepts_local_http_destination(self):
         payload = {
             **self.payload,
@@ -202,3 +205,108 @@ class WebhookEndpointURLValidationTests(TestCase):
         self.assertEqual(response.status_code, 201)
         endpoint = WebhookEndpoint.objects.get(pk=response.data["id"])
         self.assertEqual(endpoint.client_id, self.tenant.pk)
+
+
+@override_settings(
+    HOOKRELAY_ENDPOINT_ENCRYPTION_KEY=Fernet.generate_key().decode("ascii")
+)
+class WebhookEndpointSigningSecretTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.tenant = Client.objects.create(
+            client_no="signing-test-tenant",
+            name="Signing Test Tenant",
+            email="signing-test@example.com",
+        )
+        _, token = issue_integration_credential(self.tenant, "signing-tests")
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+        self.payload = {
+            "slug": "signed-endpoint",
+            "name": "Signed Endpoint",
+            "url": "https://example.com/hooks",
+            "event_types": ["order.created"],
+            "is_active": True,
+        }
+
+    def test_create_returns_secret_once_and_stores_only_ciphertext(self):
+        response = self.client.post(
+            "/api/webhooks/", self.payload, format="json"
+        )
+
+        self.assertEqual(response.status_code, 201)
+        secret = response.data["signing_secret"]
+        self.assertTrue(secret)
+
+        endpoint = WebhookEndpoint.objects.get(pk=response.data["id"])
+        self.assertNotEqual(endpoint.signing_secret_encrypted, secret)
+        self.assertEqual(
+            decrypt_signing_secret(endpoint.signing_secret_encrypted), secret
+        )
+
+        # Creation returns the plaintext secret once; never expose ciphertext.
+        self.assertEqual(response.data["signing_secret"], secret)
+        self.assertNotIn("signing_secret_encrypted", response.data)
+
+        detail = self.client.get(f"/api/webhooks/{endpoint.pk}/")
+        self.assertEqual(detail.status_code, 200)
+        self.assertNotIn("signing_secret", detail.data)
+        self.assertNotIn("signing_secret_encrypted", detail.data)
+
+        listing = self.client.get("/api/webhooks/")
+        self.assertEqual(listing.status_code, 200)
+        self.assertNotIn("signing_secret", listing.data[0])
+        self.assertNotIn("signing_secret_encrypted", listing.data[0])
+
+    def test_rotation_replaces_secret_and_returns_new_value_once(self):
+        created = self.client.post(
+            "/api/webhooks/", self.payload, format="json"
+        )
+        self.assertEqual(created.status_code, 201)
+        old_secret = created.data["signing_secret"]
+        endpoint_id = created.data["id"]
+
+        rotated = self.client.post(
+            f"/api/webhooks/{endpoint_id}/rotate-signing-secret/",
+            {},
+            format="json",
+        )
+
+        self.assertEqual(rotated.status_code, 200)
+        new_secret = rotated.data["signing_secret"]
+        self.assertTrue(new_secret)
+        self.assertNotEqual(old_secret, new_secret)
+
+        endpoint = WebhookEndpoint.objects.get(pk=endpoint_id)
+        self.assertEqual(
+            decrypt_signing_secret(endpoint.signing_secret_encrypted),
+            new_secret,
+        )
+        self.assertNotIn("signing_secret_encrypted", rotated.data)
+
+        detail = self.client.get(f"/api/webhooks/{endpoint_id}/")
+        self.assertEqual(detail.status_code, 200)
+        self.assertNotIn("signing_secret", detail.data)
+
+    def test_cannot_rotate_another_tenants_endpoint(self):
+        other_tenant = Client.objects.create(
+            client_no="signing-other-tenant",
+            name="Other Signing Tenant",
+            email="signing-other@example.com",
+        )
+        endpoint = WebhookEndpoint.objects.create(
+            client=other_tenant,
+            slug="foreign-signed-endpoint",
+            name="Foreign Signed Endpoint",
+            url="https://example.org/hooks",
+            event_types=["order.created"],
+        )
+
+        response = self.client.post(
+            f"/api/webhooks/{endpoint.pk}/rotate-signing-secret/",
+            {},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 404)
+        endpoint.refresh_from_db()
+        self.assertEqual(endpoint.signing_secret_encrypted, "")

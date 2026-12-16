@@ -44,7 +44,7 @@ class DeliveryViewSet(
 
     def get_permissions(self):
         # Worker callbacks keep their existing worker-secret protection.
-        if getattr(self, "action", None) in {"heartbeat", "result"}:
+        if getattr(self, "action", None) in {"heartbeat", "result", "signing_secret"}:
             return [WorkerSecretPermission()]
 
         # Manual retries mutate delivery state and require write access.
@@ -64,7 +64,7 @@ class DeliveryViewSet(
         queryset = super().get_queryset()
 
         # Worker callbacks authenticate separately with the worker secret.
-        if getattr(self, "action", None) in {"heartbeat", "result"}:
+        if getattr(self, "action", None) in {"heartbeat", "result", "signing_secret"}:
             return queryset
 
         # Never expose delivery records belonging to another client.
@@ -172,6 +172,42 @@ class DeliveryViewSet(
             {"message": "Heartbeat recorded.", "active": True},
             status=status.HTTP_200_OK,
         )
+
+    @action(detail=True, methods=["post"], url_path="signing-secret")
+    def signing_secret(self, request, pk=None):
+        """Return the endpoint secret only to the worker holding the active claim."""
+        input_serializer = DeliveryHeartbeatInputSerializer(data=request.data)
+        input_serializer.is_valid(raise_exception=True)
+        supplied_claim = input_serializer.validated_data["claim_token"]
+
+        with transaction.atomic():
+            delivery = (
+                Delivery.objects.select_for_update()
+                .select_related("endpoint")
+                .get(pk=self.get_object().pk)
+            )
+
+            if (
+                delivery.status != Delivery.Status.PROCESSING
+                or delivery.claim_token != supplied_claim
+            ):
+                return Response(
+                    {"message": "Delivery claim is no longer current."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            encrypted_secret = delivery.endpoint.signing_secret_encrypted
+            if not encrypted_secret:
+                return Response(
+                    {"message": "Signing secret is not configured for this endpoint."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            from apps.webhooks.signing import decrypt_signing_secret
+
+            secret = decrypt_signing_secret(encrypted_secret)
+
+        return Response({"signing_secret": secret}, status=status.HTTP_200_OK)
 
     @action(detail=True, methods=["get"], url_path="attempts")
     def attempts(self, request, pk=None):

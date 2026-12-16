@@ -1,6 +1,6 @@
 use super::{
     MAX_RESPONSE_BODY_CHARS, build_webhook_client, is_public_ip, read_bounded_response_body,
-    truncate_response_body,
+    truncate_response_body, webhook_signature,
 };
 use super::{
     delivery_idempotency_key,
@@ -48,13 +48,25 @@ async fn read_http_request(stream: &mut TcpStream) -> String {
 }
 
 async fn respond_ok(stream: &mut TcpStream) {
-    let body = r#"{"active":true}"#;
+    let body = r#"{"active":true,"signing_secret":"test-signing-secret"}"#;
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     );
     stream.write_all(response.as_bytes()).await.unwrap();
+}
+
+#[test]
+fn webhook_signature_matches_known_hmac_sha256_vector() {
+    let body = br#"{"event_id":7,"event_type":"order.created","payload":{"order_id":"ORD-1001"}}"#;
+
+    let signature = webhook_signature("test-signing-secret", "1700000000", 42, body).unwrap();
+
+    assert_eq!(
+        signature,
+        "v1=d0544f00c82995548532068635721227c911e3d017743ec1189ec86a6987b9d6"
+    );
 }
 
 #[test]
@@ -74,11 +86,11 @@ async fn webhook_request_sends_stable_idempotency_key() {
     let address = listener.local_addr().unwrap();
     let base_url = format!("http://{address}");
 
-    // The four requests are: heartbeat, webhook, heartbeat, and Django callback.
+    // Requests: heartbeat, signing secret, webhook, heartbeat, result callback.
     let server = tokio::spawn(async move {
         let mut requests = Vec::new();
 
-        for _ in 0..4 {
+        for _ in 0..5 {
             let (mut stream, _) = listener.accept().await.unwrap();
             requests.push(read_http_request(&mut stream).await);
             respond_ok(&mut stream).await;
@@ -117,13 +129,14 @@ async fn webhook_request_sends_stable_idempotency_key() {
         .expect("delivery and result callback should succeed");
 
     let requests = server.await.unwrap();
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 5);
     assert!(requests[0].contains("/api/deliveries/42/heartbeat/"));
-    assert!(requests[1].contains("POST /receiver "));
-    assert!(requests[2].contains("/api/deliveries/42/heartbeat/"));
-    assert!(requests[3].contains("/api/deliveries/42/result/"));
+    assert!(requests[1].contains("/api/deliveries/42/signing-secret/"));
+    assert!(requests[2].contains("POST /receiver "));
+    assert!(requests[3].contains("/api/deliveries/42/heartbeat/"));
+    assert!(requests[4].contains("/api/deliveries/42/result/"));
 
-    let webhook_request = requests[1].to_ascii_lowercase();
+    let webhook_request = requests[2].to_ascii_lowercase();
     assert!(
         webhook_request.contains("idempotency-key: hookrelay-delivery-42"),
         "webhook request did not contain the expected idempotency header:\n{}",
@@ -160,8 +173,8 @@ async fn temporary_heartbeat_failure_waits_for_recovery_before_webhook() {
                 .unwrap();
         drop(stream);
 
-        // Recovery heartbeat, webhook, pre-callback heartbeat, result callback.
-        for _ in 0..4 {
+        // Recovery heartbeat, secret fetch, webhook, heartbeat, result callback.
+        for _ in 0..5 {
             let (mut stream, _) = listener.accept().await.unwrap();
             requests.push(read_http_request(&mut stream).await);
             respond_ok(&mut stream).await;
@@ -200,15 +213,16 @@ async fn temporary_heartbeat_failure_waits_for_recovery_before_webhook() {
         .expect("delivery should resume after heartbeat recovery");
 
     let requests = server.await.unwrap();
-    assert_eq!(requests.len(), 5);
+    assert_eq!(requests.len(), 6);
     assert!(requests[0].contains("POST /api/deliveries/42/heartbeat/"));
     assert!(requests[1].contains("POST /api/deliveries/42/heartbeat/"));
+    assert!(requests[2].contains("/api/deliveries/42/signing-secret/"));
     assert!(
-        requests[2].contains("POST /receiver "),
+        requests[3].contains("POST /receiver "),
         "webhook should be called only after heartbeat recovery"
     );
-    assert!(requests[3].contains("POST /api/deliveries/42/heartbeat/"));
-    assert!(requests[4].contains("POST /api/deliveries/42/result/"));
+    assert!(requests[4].contains("POST /api/deliveries/42/heartbeat/"));
+    assert!(requests[5].contains("POST /api/deliveries/42/result/"));
 }
 
 #[tokio::test]
@@ -221,13 +235,13 @@ async fn callback_retry_reuses_attempt_id_without_repeating_webhook() {
         let mut requests = Vec::new();
 
         // Expected order:
-        // heartbeat, webhook, heartbeat, failed callback,
+        // heartbeat, secret, webhook, heartbeat, failed callback,
         // heartbeat, successful callback.
-        for index in 0..6 {
+        for index in 0..7 {
             let (mut stream, _) = listener.accept().await.unwrap();
             requests.push(read_http_request(&mut stream).await);
 
-            if index == 3 {
+            if index == 4 {
                 stream
                         .write_all(
                             b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -273,14 +287,15 @@ async fn callback_retry_reuses_attempt_id_without_repeating_webhook() {
         .expect("delivery should succeed after callback recovery");
 
     let requests = server.await.unwrap();
-    assert_eq!(requests.len(), 6);
+    assert_eq!(requests.len(), 7);
 
     assert!(requests[0].contains("/api/deliveries/42/heartbeat/"));
-    assert!(requests[1].contains("POST /receiver "));
-    assert!(requests[2].contains("/api/deliveries/42/heartbeat/"));
-    assert!(requests[3].contains("/api/deliveries/42/result/"));
-    assert!(requests[4].contains("/api/deliveries/42/heartbeat/"));
-    assert!(requests[5].contains("/api/deliveries/42/result/"));
+    assert!(requests[1].contains("/api/deliveries/42/signing-secret/"));
+    assert!(requests[2].contains("POST /receiver "));
+    assert!(requests[3].contains("/api/deliveries/42/heartbeat/"));
+    assert!(requests[4].contains("/api/deliveries/42/result/"));
+    assert!(requests[5].contains("/api/deliveries/42/heartbeat/"));
+    assert!(requests[6].contains("/api/deliveries/42/result/"));
 
     let callback_body = |request: &str| -> serde_json::Value {
         let (_, body) = request
@@ -289,8 +304,8 @@ async fn callback_retry_reuses_attempt_id_without_repeating_webhook() {
         serde_json::from_str(body).expect("callback body should be valid JSON")
     };
 
-    let first_result = callback_body(&requests[3]);
-    let second_result = callback_body(&requests[5]);
+    let first_result = callback_body(&requests[4]);
+    let second_result = callback_body(&requests[6]);
 
     assert_eq!(
         first_result["attempt_id"], second_result["attempt_id"],
@@ -323,14 +338,15 @@ async fn inactive_claim_after_webhook_stops_before_result_callback() {
     let server = tokio::spawn(async move {
         let mut requests = Vec::new();
 
-        for request_index in 0..3 {
+        for request_index in 0..4 {
             let (mut stream, _) = listener.accept().await.unwrap();
             let request = read_http_request(&mut stream).await;
 
             let (status, body) = match request_index {
                 0 => ("200 OK", r#"{"active":true}"#),
-                1 => ("200 OK", r#"{"received":true}"#),
-                2 => ("200 OK", r#"{"active":false}"#),
+                1 => ("200 OK", r#"{"signing_secret":"test-signing-secret"}"#),
+                2 => ("200 OK", r#"{"received":true}"#),
+                3 => ("200 OK", r#"{"active":false}"#),
                 _ => unreachable!(),
             };
 
@@ -377,15 +393,105 @@ async fn inactive_claim_after_webhook_stops_before_result_callback() {
 
     let requests = server.await.unwrap();
 
-    assert_eq!(requests.len(), 3, "unexpected number of HTTP requests");
+    assert_eq!(requests.len(), 4, "unexpected number of HTTP requests");
     assert!(requests[0].contains("POST /api/deliveries/42/heartbeat/"));
-    assert!(requests[1].contains("POST /receiver"));
-    assert!(requests[2].contains("POST /api/deliveries/42/heartbeat/"));
+    assert!(requests[1].contains("/api/deliveries/42/signing-secret/"));
+    assert!(requests[2].contains("POST /receiver"));
+    assert!(requests[3].contains("POST /api/deliveries/42/heartbeat/"));
     assert!(
         !requests
             .iter()
             .any(|request| request.contains("/api/deliveries/42/result/")),
         "worker must not report a result after the claim becomes inactive"
+    );
+}
+
+#[tokio::test]
+async fn rejected_signing_secret_never_sends_unsigned_webhook() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let base_url = format!("http://{address}");
+
+    let server =
+        tokio::spawn(async move {
+            let mut requests = Vec::new();
+
+            for index in 0..4 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = read_http_request(&mut stream).await;
+                requests.push(request);
+
+                if index == 1 {
+                    stream.write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ).await.unwrap();
+                } else {
+                    respond_ok(&mut stream).await;
+                }
+            }
+
+            requests
+        });
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+
+    let config = Config {
+        kafka_brokers: String::new(),
+        kafka_topic: String::new(),
+        kafka_dlq_topic: String::new(),
+        kafka_group_id: String::new(),
+        django_api_base_url: base_url.clone(),
+        worker_secret: "test-worker-secret-that-is-at-least-32-bytes".to_string(),
+        http_timeout_seconds: 3,
+        delivery_processing_timeout_seconds: 240,
+    };
+
+    let task = DeliveryTask {
+        delivery_id: 42,
+        claim_token: uuid::Uuid::new_v4(),
+        event_id: 7,
+        event_type: "order.created".to_string(),
+        payload: json!({"order_id": "ORD-1001"}),
+        webhook_url: format!("{base_url}/receiver"),
+    };
+
+    process_delivery(&client, &config, &task)
+        .await
+        .expect("failed delivery should still be reported to Django");
+
+    let requests = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("mock server timed out")
+        .unwrap();
+
+    assert_eq!(requests.len(), 4);
+    assert!(requests[0].contains("/api/deliveries/42/heartbeat/"));
+    assert!(requests[1].contains("/api/deliveries/42/signing-secret/"));
+    assert!(requests[2].contains("/api/deliveries/42/heartbeat/"));
+    assert!(requests[3].contains("/api/deliveries/42/result/"));
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.contains("POST /receiver")),
+        "webhook must never be sent without a signing secret"
+    );
+
+    let result_body = requests[3]
+        .split_once("\r\n\r\n")
+        .expect("result request should contain a body separator")
+        .1;
+    let result: serde_json::Value =
+        serde_json::from_str(result_body).expect("result body should be valid JSON");
+
+    assert_eq!(result["success"], false);
+    assert!(
+        result["error_message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("signing-secret retrieval failed")
     );
 }
 

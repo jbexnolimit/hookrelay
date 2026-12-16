@@ -1,4 +1,5 @@
 from datetime import timedelta
+from cryptography.fernet import Fernet
 from types import SimpleNamespace
 from django.test import SimpleTestCase
 from django.utils import timezone
@@ -15,6 +16,7 @@ from apps.core.models import Client
 from apps.core.credentials import issue_integration_credential
 from apps.events.models import Event
 from apps.webhooks.models import WebhookEndpoint
+from apps.webhooks.signing import encrypt_signing_secret
 from rest_framework.test import APIClient
 import uuid
 
@@ -328,7 +330,8 @@ class DeliveryRetryCommandTests(TestCase):
         self.assertEqual(OutboxMessage.objects.count(), 0)
 
 @override_settings(
-    HOOKRELAY_WORKER_SECRET="test-worker-secret-at-least-32-characters-long"
+    HOOKRELAY_WORKER_SECRET="test-worker-secret-at-least-32-characters-long",
+    HOOKRELAY_ENDPOINT_ENCRYPTION_KEY=Fernet.generate_key().decode("ascii"),
 )
 class DeliveryResultCallbackTests(TestCase):
     def setUp(self):
@@ -655,6 +658,52 @@ class DeliveryResultCallbackTests(TestCase):
             ).count(),
             0,
         )
+
+    def test_signing_secret_requires_worker_secret(self):
+        url = f"/api/deliveries/{self.delivery.pk}/signing-secret/"
+        payload = {"claim_token": str(self.delivery.claim_token)}
+
+        anonymous = APIClient().post(url, payload, format="json")
+        self.assertIn(anonymous.status_code, (401, 403))
+
+        invalid = APIClient()
+        invalid.credentials(
+            HTTP_X_HOOKRELAY_WORKER_SECRET="incorrect-worker-secret-value"
+        )
+        response = invalid.post(url, payload, format="json")
+        self.assertIn(response.status_code, (401, 403))
+
+    def test_signing_secret_requires_current_claim_and_returns_secret(self):
+        secret = "test-endpoint-signing-secret"
+        self.delivery.endpoint.signing_secret_encrypted = encrypt_signing_secret(
+            secret
+        )
+        self.delivery.endpoint.save(update_fields=["signing_secret_encrypted"])
+
+        url = f"/api/deliveries/{self.delivery.pk}/signing-secret/"
+        stale = self.client.post(
+            url,
+            {"claim_token": str(uuid.uuid4())},
+            format="json",
+        )
+        self.assertEqual(stale.status_code, 409)
+
+        current = self.client.post(
+            url,
+            {"claim_token": str(self.delivery.claim_token)},
+            format="json",
+        )
+        self.assertEqual(current.status_code, 200)
+        self.assertEqual(current.data["signing_secret"], secret)
+
+    def test_signing_secret_rejects_endpoint_without_configured_secret(self):
+        response = self.client.post(
+            f"/api/deliveries/{self.delivery.pk}/signing-secret/",
+            {"claim_token": str(self.delivery.claim_token)},
+            format="json",
+        )
+        self.assertEqual(response.status_code, 409)
+
 
 class ManualDeliveryRetryTests(TestCase):
     def setUp(self):
