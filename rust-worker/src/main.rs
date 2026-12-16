@@ -7,6 +7,7 @@ mod worker;
 
 use anyhow::{Context, Result};
 use config::Config;
+use reqwest::redirect::Policy;
 use std::time::Duration;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -26,6 +27,8 @@ async fn main() -> Result<()> {
     let http_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(config.http_timeout_seconds))
         .connect_timeout(Duration::from_secs(config.http_timeout_seconds.clamp(1, 5)))
+        .redirect(Policy::none())
+        .no_proxy()
         .build()
         .context("Failed to create internal HTTP client")?;
 
