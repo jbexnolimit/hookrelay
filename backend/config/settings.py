@@ -18,20 +18,54 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
 
 # Dedicated machine-to-machine authentication for Rust worker callbacks.
-HOOKRELAY_WORKER_SECRET = os.getenv("HOOKRELAY_WORKER_SECRET", "")
+from django.core.exceptions import ImproperlyConfigured
 
+HOOKRELAY_WORKER_SECRET = os.getenv("HOOKRELAY_WORKER_SECRET", "").strip()
 
+# Environment-driven settings: safe local defaults, fail-closed production.
+def _env_bool(name, default):
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
 
-# Quick-start development settings - unsuitable for production
-# See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
+DEBUG = _env_bool("DJANGO_DEBUG", False)
+SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "").strip()
+if not SECRET_KEY:
+    raise ImproperlyConfigured("DJANGO_SECRET_KEY must be configured.")
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-a%x+u!k+4kmia_fddsyy6(i&9lzo#rx)t0m(804nlswfp5b152'
+_default_hosts = "localhost,127.0.0.1,host.docker.internal" if DEBUG else ""
+_allowed_hosts = os.getenv("DJANGO_ALLOWED_HOSTS", _default_hosts)
+ALLOWED_HOSTS = [host.strip() for host in _allowed_hosts.split(",") if host.strip()]
 
-# SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+if not DEBUG and not ALLOWED_HOSTS:
+    raise ImproperlyConfigured(
+        "DJANGO_ALLOWED_HOSTS must be configured when DEBUG is False."
+    )
 
-ALLOWED_HOSTS = os.getenv("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1,host.docker.internal").split(",")
+if not DEBUG and len(HOOKRELAY_WORKER_SECRET) < 32:
+    raise ImproperlyConfigured(
+        "HOOKRELAY_WORKER_SECRET must contain at least 32 characters when DEBUG is False."
+    )
+
+SECURE_SSL_REDIRECT = _env_bool("DJANGO_SECURE_SSL_REDIRECT", not DEBUG)
+SESSION_COOKIE_SECURE = _env_bool("DJANGO_SESSION_COOKIE_SECURE", not DEBUG)
+CSRF_COOKIE_SECURE = _env_bool("DJANGO_CSRF_COOKIE_SECURE", not DEBUG)
+SECURE_CONTENT_TYPE_NOSNIFF = True
+X_FRAME_OPTIONS = "DENY"
+SECURE_REFERRER_POLICY = "strict-origin-when-cross-origin"
+
+SECURE_HSTS_SECONDS = int(
+    os.getenv("DJANGO_SECURE_HSTS_SECONDS", "0" if DEBUG else "31536000")
+)
+SECURE_HSTS_INCLUDE_SUBDOMAINS = _env_bool(
+    "DJANGO_SECURE_HSTS_INCLUDE_SUBDOMAINS", False
+)
+SECURE_HSTS_PRELOAD = _env_bool("DJANGO_SECURE_HSTS_PRELOAD", False)
+
+if _env_bool("DJANGO_USE_X_FORWARDED_PROTO", False):
+    # Only enable when a trusted reverse proxy overwrites this header.
+    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 
 
 # Application definition

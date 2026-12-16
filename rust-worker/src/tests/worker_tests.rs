@@ -1,5 +1,11 @@
-use super::{MAX_RESPONSE_BODY_CHARS, truncate_response_body};
-use super::{delivery_idempotency_key, process_delivery};
+use super::{
+    MAX_RESPONSE_BODY_CHARS, build_webhook_client, is_public_ip, read_bounded_response_body,
+    truncate_response_body,
+};
+use super::{
+    delivery_idempotency_key,
+    process_delivery_allow_private_destinations_for_test as process_delivery,
+};
 use crate::config::Config;
 use crate::models::DeliveryTask;
 use reqwest::Client;
@@ -437,4 +443,165 @@ async fn inactive_claim_stops_before_calling_webhook() {
         !request.contains("/receiver"),
         "inactive claim should stop processing before calling the webhook"
     );
+}
+
+// Production webhook security regression tests.
+
+#[test]
+fn public_ip_policy_rejects_local_and_special_addresses() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    let rejected = [
+        "0.0.0.0",
+        "10.0.0.1",
+        "100.64.0.1",
+        "100.127.255.255",
+        "127.0.0.1",
+        "169.254.169.254",
+        "172.16.0.1",
+        "192.0.2.1",
+        "192.168.1.1",
+        "198.18.0.1",
+        "198.19.255.255",
+        "198.51.100.1",
+        "203.0.113.1",
+        "224.0.0.1",
+        "255.255.255.255",
+        "::",
+        "100::1",
+        "100:0:0:1::1",
+        "64:ff9b::1",
+        "64:ff9b:1::1",
+        "::1",
+        "::ffff:127.0.0.1",
+        "::ffff:10.0.0.1",
+        "::ffff:192.0.2.1",
+        "fc00::1",
+        "fe80::1",
+        "2001:db8::1",
+        "2001:2::1",
+        "2001:20::1",
+        "2001:30::1",
+        "2001:1ff:ffff::1",
+        "3fff:0:f::1",
+        "2002::1",
+    ];
+
+    for raw in rejected {
+        let address: IpAddr = raw.parse().expect("test address should parse");
+        assert!(
+            !is_public_ip(address),
+            "special or non-public address was accepted: {raw}"
+        );
+    }
+
+    let accepted = [
+        "1.1.1.1",
+        "8.8.8.8",
+        "2606:4700:4700::1111",
+        "::ffff:8.8.8.8",
+    ];
+
+    for raw in accepted {
+        let address: IpAddr = raw.parse().expect("test address should parse");
+        assert!(
+            is_public_ip(address),
+            "expected globally routable address to be accepted: {raw}"
+        );
+    }
+
+    // Keep the explicit types exercised in this test easy to recognize
+    // when extending the policy's IPv4 and IPv6 coverage.
+    let _: Ipv4Addr = "192.168.1.1".parse().unwrap();
+    let _: Ipv6Addr = "::1".parse().unwrap();
+}
+
+#[tokio::test]
+async fn production_webhook_client_rejects_loopback_destination() {
+    let result = build_webhook_client("http://127.0.0.1:8001/receiver", 3, false).await;
+
+    assert!(
+        result.is_err(),
+        "production webhook client must reject loopback destinations"
+    );
+}
+
+#[tokio::test]
+async fn production_webhook_client_rejects_localhost_destination() {
+    let result = build_webhook_client("http://localhost:8001/receiver", 3, false).await;
+
+    assert!(
+        result.is_err(),
+        "production webhook client must reject localhost resolving to loopback"
+    );
+}
+
+#[tokio::test]
+async fn webhook_client_does_not_follow_redirects() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let url = format!("http://{address}/start");
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request = read_http_request(&mut stream).await;
+
+        stream
+            .write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: /second\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+        request
+    });
+
+    let client = build_webhook_client(&url, 3, true)
+        .await
+        .expect("test client should allow its local mock destination");
+
+    let response = client
+        .get(&url)
+        .send()
+        .await
+        .expect("redirect response should be returned directly");
+
+    assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+
+    let request = server.await.unwrap();
+    assert!(request.starts_with("GET /start "));
+}
+
+#[tokio::test]
+async fn response_body_reader_returns_at_most_the_character_limit() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _request = read_http_request(&mut stream).await;
+
+        let body = "x".repeat(20_000);
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+
+        stream.write_all(response.as_bytes()).await.unwrap();
+    });
+
+    let response = Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap()
+        .get(format!("http://{address}/large-response"))
+        .send()
+        .await
+        .expect("mock response should be received");
+
+    let body = read_bounded_response_body(response).await;
+
+    assert_eq!(body.chars().count(), MAX_RESPONSE_BODY_CHARS);
+    server.await.unwrap();
 }

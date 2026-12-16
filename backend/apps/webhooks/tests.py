@@ -52,6 +52,45 @@ class WebhookEndpointURLValidationTests(TestCase):
         self.assertEqual(response.status_code, 201)
         self.assertEqual(WebhookEndpoint.objects.count(), 1)
 
+    def test_rejects_non_public_ip_literals_when_debug_disabled(self):
+        from django.test import override_settings
+
+        private_urls = [
+            "http://127.0.0.1:8001/receiver",
+            "http://10.0.0.5/receiver",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]/receiver",
+            "http://[fc00::1]/receiver",
+            "http://localhost/receiver",
+            "http://service.localhost/receiver",
+            "http://metadata.google.internal/receiver",
+        ]
+
+        with override_settings(DEBUG=False):
+            for url in private_urls:
+                with self.subTest(url=url):
+                    response = self.client.post(
+                        "/api/webhooks/",
+                        {**self.payload, "url": url},
+                        format="json",
+                    )
+                    self.assertEqual(response.status_code, 400, url)
+
+    def test_rejects_embedded_url_credentials(self):
+        payload = {
+            **self.payload,
+            "url": "https://user:password@example.com/webhooks",
+        }
+
+        response = self.client.post(
+            "/api/webhooks/",
+            payload,
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("url", response.data)
+
     def test_rejects_ftp_destination(self):
         payload = {
             **self.payload,

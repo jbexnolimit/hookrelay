@@ -25,8 +25,9 @@ async fn main() -> Result<()> {
 
     let http_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(config.http_timeout_seconds))
+        .connect_timeout(Duration::from_secs(config.http_timeout_seconds.clamp(1, 5)))
         .build()
-        .context("Failed to create HTTP client")?;
+        .context("Failed to create internal HTTP client")?;
 
     info!("Starting HookRelay Rust worker");
 

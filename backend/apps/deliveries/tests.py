@@ -494,6 +494,59 @@ class DeliveryResultCallbackTests(TestCase):
         self.assertEqual(self.delivery.claim_token, current_token)
         self.assertEqual(self.delivery.worker_heartbeat_at, old_heartbeat)
 
+    def test_success_callback_requires_http_2xx(self):
+        for code in (None, 199, 300, 500):
+            with self.subTest(status_code=code):
+                payload = {
+                    "attempt_id": str(uuid.uuid4()),
+                    "claim_token": str(self.delivery.claim_token),
+                    "success": True,
+                    "response_time_ms": 10,
+                }
+                if code is not None:
+                    payload["http_status_code"] = code
+                response = self.client.post(self.url, payload, format="json")
+                self.assertEqual(response.status_code, 400)
+
+        self.assertEqual(DeliveryAttempt.objects.filter(delivery=self.delivery).count(), 0)
+
+    def test_failed_callback_rejects_http_2xx(self):
+        response = self.client.post(self.url, {
+            "attempt_id": str(uuid.uuid4()),
+            "claim_token": str(self.delivery.claim_token),
+            "success": False,
+            "http_status_code": 201,
+        }, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(DeliveryAttempt.objects.filter(delivery=self.delivery).count(), 0)
+
+    def test_network_failure_without_http_status_is_valid(self):
+        response = self.client.post(self.url, {
+            "attempt_id": str(uuid.uuid4()),
+            "claim_token": str(self.delivery.claim_token),
+            "success": False,
+            "http_status_code": None,
+            "error_message": "Connection timed out",
+        }, format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(DeliveryAttempt.objects.filter(delivery=self.delivery).count(), 1)
+
+    def test_callback_rejects_oversized_text_fields(self):
+        for field, value in (
+            ("response_body", "x" * 2001),
+            ("error_message", "x" * 4001),
+        ):
+            with self.subTest(field=field):
+                response = self.client.post(self.url, {
+                    "attempt_id": str(uuid.uuid4()),
+                    "claim_token": str(self.delivery.claim_token),
+                    "success": False,
+                    field: value,
+                }, format="json")
+                self.assertEqual(response.status_code, 400)
+
+        self.assertEqual(DeliveryAttempt.objects.filter(delivery=self.delivery).count(), 0)
+
     def test_duplicate_callback_does_not_create_another_attempt(self):
         attempt_id = str(uuid.uuid4())
         payload = {

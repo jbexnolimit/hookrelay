@@ -62,7 +62,14 @@ pub async fn run(config: Config, http_client: reqwest::Client) -> Result<()> {
     let mut consecutive_failures = 0_u32;
 
     loop {
-        match run_consumer_session(&config, &http_client, shutdown_signal.as_mut()).await {
+        match run_consumer_session(
+            &config,
+            &http_client,
+            shutdown_signal.as_mut(),
+            &mut consecutive_failures,
+        )
+        .await
+        {
             Ok(SessionOutcome::Shutdown) => {
                 info!("Worker stopped cleanly");
                 return Ok(());
@@ -71,8 +78,11 @@ pub async fn run(config: Config, http_client: reqwest::Client) -> Result<()> {
                 return Err(error);
             }
             Ok(SessionOutcome::Restart) => {
-                consecutive_failures = 0;
-                info!("Restarting Kafka consumer after interrupted processing");
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                info!(
+                    consecutive_failures,
+                    "Restarting Kafka consumer after processing timeout"
+                );
             }
             Err(error) => {
                 consecutive_failures = consecutive_failures.saturating_add(1);
@@ -105,6 +115,7 @@ async fn run_consumer_session<F>(
     config: &Config,
     http_client: &reqwest::Client,
     mut shutdown_signal: Pin<&mut F>,
+    consecutive_failures: &mut u32,
 ) -> Result<SessionOutcome>
 where
     F: Future<Output = Result<()>>,
@@ -263,6 +274,9 @@ where
             .commit_message(&message, CommitMode::Sync)
             .context("Failed to commit processed Kafka message")?;
 
+        // Reset backoff after a delivery completes and its offset is committed.
+        *consecutive_failures = 0;
+
         info!(delivery_id = task.delivery_id, "Kafka task committed");
     }
 
@@ -273,4 +287,25 @@ where
     }
 
     Ok(SessionOutcome::Shutdown)
+}
+
+#[cfg(test)]
+mod restart_delay_tests {
+    use super::restart_delay_seconds;
+
+    #[test]
+    fn restart_delay_uses_bounded_exponential_backoff() {
+        for (failures, expected) in [
+            (0, 2),
+            (1, 2),
+            (2, 4),
+            (3, 8),
+            (4, 16),
+            (5, 30),
+            (6, 30),
+            (100, 30),
+        ] {
+            assert_eq!(restart_delay_seconds(failures), expected);
+        }
+    }
 }

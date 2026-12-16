@@ -70,13 +70,26 @@ class DeliveryResultInputSerializer(serializers.Serializer):
     )
 
     response_body = serializers.CharField(
-        required=False,
-        allow_blank=True,
-        default="",
+        required=False, allow_blank=True, default="", max_length=2000
+    )
+    error_message = serializers.CharField(
+        required=False, allow_blank=True, default="", max_length=4000
     )
 
-    error_message = serializers.CharField(
-        required=False,
-        allow_blank=True,
-        default="",
-    )
+    def validate(self, attrs):
+        success = attrs["success"]
+        status_code = attrs.get("http_status_code")
+
+        if success and (
+            status_code is None or not 200 <= status_code < 300
+        ):
+            raise serializers.ValidationError({
+                "http_status_code": "A successful delivery requires an HTTP 2xx status."
+            })
+
+        if not success and status_code is not None and 200 <= status_code < 300:
+            raise serializers.ValidationError({
+                "http_status_code": "A failed delivery cannot have an HTTP 2xx status."
+            })
+
+        return attrs
