@@ -635,3 +635,15 @@ operation against a named target database.
 The platform API fails closed if Gatekeeper cannot validate the bearer token or
 permission. Do not expose `GATEKEEPER_URL`, database credentials, or machine tokens
 to browser code.
+
+## License
+
+HookRelay is proprietary software. The repository is public
+for viewing and evaluation purposes, but no general license
+is granted to reuse, modify, redistribute, or commercially
+exploit the code. Written permission from the copyright
+holder is required, except where applicable law provides
+otherwise.
+
+Third-party components remain subject to their respective
+licenses. See the LICENSE file for details.
