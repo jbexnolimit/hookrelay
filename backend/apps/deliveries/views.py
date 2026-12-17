@@ -1,6 +1,7 @@
 import logging
 import uuid
 
+from django.core.exceptions import ImproperlyConfigured
 from django.db import transaction
 from django.utils import timezone
 from rest_framework import mixins, status, viewsets
@@ -205,7 +206,22 @@ class DeliveryViewSet(
 
             from apps.webhooks.signing import decrypt_signing_secret
 
-            secret = decrypt_signing_secret(encrypted_secret)
+            try:
+                secret = decrypt_signing_secret(encrypted_secret)
+            except ImproperlyConfigured:
+                logger.exception(
+                    "Could not decrypt signing secret for delivery_id=%s",
+                    delivery.pk,
+                )
+                return Response(
+                    {
+                        "message": (
+                            "Signing secret is temporarily unavailable "
+                            "because of a server configuration error."
+                        )
+                    },
+                    status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                )
 
         return Response({"signing_secret": secret}, status=status.HTTP_200_OK)
 

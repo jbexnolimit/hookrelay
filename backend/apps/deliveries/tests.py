@@ -1,25 +1,26 @@
+import uuid
 from datetime import timedelta
-from cryptography.fernet import Fernet
 from types import SimpleNamespace
-from django.test import SimpleTestCase
+from unittest.mock import call, patch
+
+from cryptography.fernet import Fernet
+from django.core.exceptions import ImproperlyConfigured
+from django.core.management import call_command
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
+from rest_framework.test import APIClient
+
+from apps.core.credentials import issue_integration_credential
+from apps.core.models import Client
 from apps.deliveries.models import Delivery, DeliveryAttempt, OutboxMessage
 from apps.deliveries.retry import (
     RETRY_DELAYS_SECONDS,
     is_retryable_failure,
     schedule_retry,
 )
-from unittest.mock import patch, call
-from django.core.management import call_command
-from django.test import TestCase, override_settings
-from apps.core.models import Client
-from apps.core.credentials import issue_integration_credential
 from apps.events.models import Event
 from apps.webhooks.models import WebhookEndpoint
 from apps.webhooks.signing import encrypt_signing_secret
-from rest_framework.test import APIClient
-import uuid
-
 
 
 class RetryabilityTests(SimpleTestCase):
@@ -695,6 +696,27 @@ class DeliveryResultCallbackTests(TestCase):
         )
         self.assertEqual(current.status_code, 200)
         self.assertEqual(current.data["signing_secret"], secret)
+
+    @patch(
+        "apps.webhooks.signing.decrypt_signing_secret",
+        side_effect=ImproperlyConfigured("decryption failed"),
+    )
+    def test_signing_secret_decryption_failure_returns_503(self, decrypt_mock):
+        self.delivery.endpoint.signing_secret_encrypted = encrypt_signing_secret(
+            "test-placeholder-secret"
+        )
+        self.delivery.endpoint.save(update_fields=["signing_secret_encrypted"])
+
+        response = self.client.post(
+            f"/api/deliveries/{self.delivery.pk}/signing-secret/",
+            {"claim_token": str(self.delivery.claim_token)},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("configuration error", response.data["message"])
+        self.assertNotIn("decryption failed", response.data["message"])
+        decrypt_mock.assert_called_once()
 
     def test_signing_secret_rejects_endpoint_without_configured_secret(self):
         response = self.client.post(
