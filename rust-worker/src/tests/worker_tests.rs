@@ -136,11 +136,40 @@ async fn webhook_request_sends_stable_idempotency_key() {
     assert!(requests[3].contains("/api/deliveries/42/heartbeat/"));
     assert!(requests[4].contains("/api/deliveries/42/result/"));
 
-    let webhook_request = requests[2].to_ascii_lowercase();
+    let webhook_request = &requests[2];
+    let (headers, body) = webhook_request
+        .split_once("\r\n\r\n")
+        .expect("webhook request must contain HTTP headers and a body");
+
+    let header_value = |name: &str| {
+        headers.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    };
+
+    assert_eq!(
+        header_value("Idempotency-Key"),
+        Some("hookrelay-delivery-42")
+    );
+    assert_eq!(header_value("X-HookRelay-Delivery"), Some("42"));
+
+    let timestamp =
+        header_value("X-HookRelay-Timestamp").expect("webhook request must contain a timestamp");
     assert!(
-        webhook_request.contains("idempotency-key: hookrelay-delivery-42"),
-        "webhook request did not contain the expected idempotency header:\n{}",
-        requests[1]
+        timestamp.parse::<u64>().is_ok(),
+        "timestamp must be a Unix timestamp"
+    );
+
+    let signature =
+        header_value("X-HookRelay-Signature").expect("webhook request must contain a signature");
+    let expected_signature =
+        webhook_signature("test-signing-secret", timestamp, 42, body.as_bytes())
+            .expect("signature calculation should succeed");
+
+    assert_eq!(
+        signature, expected_signature,
+        "signature must match the exact HTTP request body"
     );
 }
 
