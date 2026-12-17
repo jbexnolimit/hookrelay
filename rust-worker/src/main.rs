@@ -12,6 +12,16 @@ use std::time::Duration;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
+fn build_internal_http_client(timeout: Duration) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(Duration::from_secs(timeout.as_secs().clamp(1, 5)))
+        .redirect(Policy::none())
+        .no_proxy()
+        .build()
+        .context("Failed to create internal HTTP client")
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     dotenvy::dotenv().ok();
@@ -24,15 +34,51 @@ async fn main() -> Result<()> {
 
     let config = Config::from_env()?;
 
-    let http_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(config.http_timeout_seconds))
-        .connect_timeout(Duration::from_secs(config.http_timeout_seconds.clamp(1, 5)))
-        .redirect(Policy::none())
-        .no_proxy()
-        .build()
-        .context("Failed to create internal HTTP client")?;
+    let http_client = build_internal_http_client(Duration::from_secs(config.http_timeout_seconds))?;
 
     info!("Starting HookRelay Rust worker");
 
     kafka_consumer::run(config, http_client).await
+}
+
+#[cfg(test)]
+mod internal_http_client_tests {
+    use super::build_internal_http_client;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn internal_client_does_not_follow_redirects() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0_u8; 1024];
+            let _ = stream.read(&mut buffer).await.unwrap();
+
+            stream
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\n\
+                      Location: /redirect-target\r\n\
+                      Content-Length: 0\r\n\
+                      Connection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+
+        let client = build_internal_http_client(Duration::from_secs(3))
+            .expect("internal client should build");
+
+        let response = client
+            .get(format!("http://{address}/start"))
+            .send()
+            .await
+            .expect("redirect response should be returned directly");
+
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+        server.await.unwrap();
+    }
 }

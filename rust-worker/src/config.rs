@@ -39,10 +39,8 @@ impl Config {
             .unwrap_or_else(|_| "240".to_string())
             .parse::<u64>()
             .context("DELIVERY_PROCESSING_TIMEOUT_SECONDS must be a positive integer")?;
-
-        if delivery_processing_timeout_seconds == 0 {
-            anyhow::bail!("DELIVERY_PROCESSING_TIMEOUT_SECONDS must be greater than zero");
-        }
+        let delivery_processing_timeout_seconds =
+            validate_delivery_processing_timeout(delivery_processing_timeout_seconds)?;
 
         let django_api_base_url = env_or("DJANGO_API_BASE_URL", "http://127.0.0.1:8001");
         let api_url = Url::parse(&django_api_base_url)
@@ -78,6 +76,54 @@ impl Config {
     }
 }
 
+const MAX_DELIVERY_PROCESSING_TIMEOUT_SECONDS: u64 = 270;
+
+fn validate_delivery_processing_timeout(seconds: u64) -> Result<u64> {
+    if seconds == 0 {
+        anyhow::bail!("DELIVERY_PROCESSING_TIMEOUT_SECONDS must be greater than zero");
+    }
+    if seconds > MAX_DELIVERY_PROCESSING_TIMEOUT_SECONDS {
+        anyhow::bail!(
+            "DELIVERY_PROCESSING_TIMEOUT_SECONDS must not exceed {} seconds (Kafka maximum poll interval: 300 seconds)",
+            MAX_DELIVERY_PROCESSING_TIMEOUT_SECONDS
+        );
+    }
+    Ok(seconds)
+}
+
 fn env_or(key: &str, default: &str) -> String {
     env::var(key).unwrap_or_else(|_| default.to_string())
+}
+
+#[cfg(test)]
+mod config_timeout_tests {
+    use super::{MAX_DELIVERY_PROCESSING_TIMEOUT_SECONDS, validate_delivery_processing_timeout};
+
+    #[test]
+    fn accepts_default_processing_timeout() {
+        assert_eq!(validate_delivery_processing_timeout(240).unwrap(), 240);
+    }
+
+    #[test]
+    fn accepts_safe_timeout_limit() {
+        assert_eq!(
+            validate_delivery_processing_timeout(MAX_DELIVERY_PROCESSING_TIMEOUT_SECONDS).unwrap(),
+            270
+        );
+    }
+
+    #[test]
+    fn rejects_zero_processing_timeout() {
+        assert!(validate_delivery_processing_timeout(0).is_err());
+    }
+
+    #[test]
+    fn rejects_timeout_above_safe_limit() {
+        assert!(validate_delivery_processing_timeout(271).is_err());
+    }
+
+    #[test]
+    fn rejects_kafka_poll_interval_timeout() {
+        assert!(validate_delivery_processing_timeout(300).is_err());
+    }
 }
