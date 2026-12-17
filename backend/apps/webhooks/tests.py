@@ -1,4 +1,4 @@
-from django.test import TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 from cryptography.fernet import Fernet
 
 from apps.core.credentials import issue_integration_credential
@@ -6,7 +6,7 @@ from apps.core.models import Client
 from rest_framework.test import APIClient
 
 from apps.webhooks.models import WebhookEndpoint
-from apps.webhooks.signing import decrypt_signing_secret
+from apps.webhooks.signing import decrypt_signing_secret, verify_webhook_signature
 
 
 class WebhookEndpointURLValidationTests(TestCase):
@@ -310,3 +310,106 @@ class WebhookEndpointSigningSecretTests(TestCase):
         self.assertEqual(response.status_code, 404)
         endpoint.refresh_from_db()
         self.assertEqual(endpoint.signing_secret_encrypted, "")
+
+
+class WebhookSignatureVerificationTests(SimpleTestCase):
+    secret = "test-signing-secret"
+    timestamp = "1700000000"
+    delivery_id = 42
+    body = (
+        b'{"event_id":7,"event_type":"order.created",'
+        b'"payload":{"order_id":"ORD-1001"}}'
+    )
+    signature = (
+        "v1=d0544f00c82995548532068635721227c911e3d017743ec1189ec86a6987b9d6"
+    )
+    now = 1700000000
+
+    def verify(self, **overrides):
+        values = {
+            "secret": self.secret,
+            "timestamp": self.timestamp,
+            "delivery_id": self.delivery_id,
+            "signature": self.signature,
+            "body": self.body,
+            "now": self.now,
+        }
+        values.update(overrides)
+        return verify_webhook_signature(**values)
+
+    def test_accepts_rust_worker_signature_vector(self):
+        self.assertTrue(self.verify())
+
+    def test_rejects_modified_body(self):
+        self.assertFalse(self.verify(body=self.body + b" "))
+
+    def test_rejects_wrong_secret(self):
+        self.assertFalse(self.verify(secret="wrong-signing-secret"))
+
+    def test_rejects_malformed_signatures(self):
+        for signature in ("", "invalid", "v1=ABC", None):
+            with self.subTest(signature=signature):
+                self.assertFalse(self.verify(signature=signature))
+
+    def test_rejects_stale_and_future_timestamps(self):
+        self.assertFalse(self.verify(now=self.now + 301))
+        self.assertFalse(self.verify(now=self.now - 301))
+
+    def test_rejects_malformed_timestamp(self):
+        for timestamp in ("", "-1", "1.5", "not-a-time"):
+            with self.subTest(timestamp=timestamp):
+                self.assertFalse(self.verify(timestamp=timestamp))
+
+    def test_rejects_invalid_delivery_ids(self):
+        for delivery_id in (0, -1, "0", "-2", "abc", "1.5"):
+            with self.subTest(delivery_id=delivery_id):
+                self.assertFalse(self.verify(delivery_id=delivery_id))
+
+    def test_rejects_non_bytes_body(self):
+        self.assertFalse(self.verify(body="not bytes"))
+
+    def test_rejects_negative_tolerance(self):
+        self.assertFalse(
+            verify_webhook_signature(
+                self.secret,
+                self.timestamp,
+                self.delivery_id,
+                self.signature,
+                self.body,
+                now=self.now,
+                tolerance_seconds=-1,
+            )
+        )
+
+    def test_rejects_boolean_delivery_ids(self):
+        for delivery_id in (True, False):
+            with self.subTest(delivery_id=delivery_id):
+                self.assertFalse(self.verify(delivery_id=delivery_id))
+
+    def test_accepts_timestamp_at_tolerance_boundary(self):
+        self.assertTrue(self.verify(now=self.now + 300))
+        self.assertTrue(self.verify(now=self.now - 300))
+        self.assertFalse(self.verify(now=self.now + 300.5))
+        self.assertFalse(self.verify(now=self.now - 300.5))
+
+    def test_rejects_invalid_time_arguments(self):
+        for now in (True, "1700000000", float("inf"), float("nan")):
+            with self.subTest(now=now):
+                self.assertFalse(self.verify(now=now))
+
+        for tolerance in (-1, True, "300", float("inf"), float("nan")):
+            with self.subTest(tolerance=tolerance):
+                self.assertFalse(
+                    verify_webhook_signature(
+                        self.secret,
+                        self.timestamp,
+                        self.delivery_id,
+                        self.signature,
+                        self.body,
+                        now=self.now,
+                        tolerance_seconds=tolerance,
+                    )
+                )
+
+    def test_rejects_unencodable_secret(self):
+        self.assertFalse(self.verify(secret="\ud800"))
