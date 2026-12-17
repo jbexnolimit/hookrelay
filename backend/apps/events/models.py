@@ -27,6 +27,10 @@ class Event(models.Model):
                 fields=["event_type", "created_at"],
                 name="event_type_created_idx",
             ),
+            models.Index(
+                fields=["created_at"],
+                name="event_created_at_idx",
+            ),
         ]
         constraints = [
             models.UniqueConstraint(

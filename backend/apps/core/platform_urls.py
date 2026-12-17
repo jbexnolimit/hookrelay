@@ -1,5 +1,7 @@
 from django.urls import path
 
+from apps.core.platform_health import PlatformHealthView
+
 from apps.core.platform_views import (
     PlatformClientDetailView,
     PlatformClientListCreateView,
@@ -10,6 +12,7 @@ from apps.core.platform_views import (
 )
 
 urlpatterns = [
+    path("health/", PlatformHealthView.as_view(), name="platform-health"),
     path("clients/", PlatformClientListCreateView.as_view(), name="platform-clients"),
     path(
         "clients/<uuid:client_id>/",

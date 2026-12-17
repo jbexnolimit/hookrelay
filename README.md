@@ -212,6 +212,7 @@ The worker connects to Kafka, consumes delivery tasks, sends HTTP requests to we
 | GET, POST | `/api/events/` | Submit and retrieve events |
 | GET | `/api/deliveries/` | View delivery records |
 | GET | `/api/analytics/` | View delivery analytics |
+| GET | `/api/platform/health/` | Platform-admin operational health and workspace metrics |
 | POST | `/api/dev/receiver/success/` | Successful demo receiver |
 | POST | `/api/dev/receiver/fail/` | Failing demo receiver |
 | POST | `/api/dev/receiver/recover/` | Receiver that fails temporarily, then succeeds |
@@ -250,6 +251,22 @@ curl -X POST http://127.0.0.1:8001/api/events/ \
 ```
 
 The API stores the event, finds active webhook subscriptions matching its event type, creates delivery records, and records delivery tasks in the PostgreSQL transactional outbox. The outbox dispatcher publishes those tasks to Kafka.
+
+### Platform health monitoring
+
+`GET /api/platform/health/` provides operational summaries for platform
+administrators. It requires the Gatekeeper `hookrelay.platform_admin`
+permission; workspace selection alone does not authorize platform access.
+
+The response includes paginated workspace totals, all-time delivery outcomes,
+event and delivery activity over the previous 24 hours, queue and transactional
+outbox backlog indicators, delivery-attempt latency where data is available,
+and candidates for stale processing. Workspace rows include both all-time
+counts and current delivery-status counts.
+
+Worker health and Kafka consumer lag are reported as `unknown` or `null` until
+worker-heartbeat and consumer-lag telemetry are instrumented. These fields
+must not be interpreted as proof that either component is healthy.
 
 ### View deliveries
 

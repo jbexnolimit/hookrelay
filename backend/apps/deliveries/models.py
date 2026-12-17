@@ -124,6 +124,12 @@ class DeliveryAttempt(models.Model):
                 name="unique_delivery_attempt_no",
             ),
         ]
+        indexes = [
+            models.Index(
+                fields=["attempted_at"],
+                name="attempted_at_idx",
+            ),
+        ]
 
     def __str__(self):
         return (
