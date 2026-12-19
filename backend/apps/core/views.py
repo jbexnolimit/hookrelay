@@ -42,9 +42,46 @@ class WorkerInstanceHeartbeatView(APIView):
             )
 
         now = timezone.now()
+        defaults = {"last_seen_at": now}
+        if "kafka_status" in request.data:
+            kafka_status = request.data.get("kafka_status")
+            if not isinstance(kafka_status, str) or kafka_status not in (
+                "healthy", "unavailable", "unknown"
+            ):
+                return Response(
+                    {"detail": "Invalid kafka_status."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            consumer_lag = request.data.get("consumer_lag")
+            assigned_partitions = request.data.get("assigned_partitions")
+            if kafka_status == "healthy":
+                if (
+                    isinstance(consumer_lag, bool)
+                    or not isinstance(consumer_lag, int)
+                    or consumer_lag < 0
+                    or isinstance(assigned_partitions, bool)
+                    or not isinstance(assigned_partitions, int)
+                    or assigned_partitions < 1
+                ):
+                    return Response(
+                        {"detail": "Invalid healthy Kafka telemetry."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+            else:
+                consumer_lag = None
+                assigned_partitions = None
+
+            defaults.update({
+                "kafka_status": kafka_status,
+                "consumer_lag": consumer_lag,
+                "assigned_partitions": assigned_partitions,
+                "kafka_metrics_at": now,
+            })
+
         WorkerInstance.objects.update_or_create(
             instance_id=instance_id,
-            defaults={"last_seen_at": now},
+            defaults=defaults,
         )
         return Response({
             "status": "ok",

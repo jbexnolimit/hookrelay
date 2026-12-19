@@ -101,6 +101,10 @@ class WorkerInstance(models.Model):
     instance_id = models.UUIDField(primary_key=True, editable=False)
     last_seen_at = models.DateTimeField()
     created_at = models.DateTimeField(auto_now_add=True)
+    kafka_status = models.CharField(max_length=20, default="unknown")
+    consumer_lag = models.PositiveBigIntegerField(null=True, blank=True)
+    assigned_partitions = models.PositiveIntegerField(null=True, blank=True)
+    kafka_metrics_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ["-last_seen_at"]

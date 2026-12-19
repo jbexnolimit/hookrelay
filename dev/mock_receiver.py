@@ -24,6 +24,34 @@ class Handler(BaseHTTPRequestHandler):
         return self.respond(404, {"error": "not found"})
 
     def do_POST(self):
+        if self.path in ("/fail", "/rate-limit"):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            try:
+                payload = json.loads(body)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                payload = {"raw": body.decode("utf-8", errors="replace")}
+
+            record = {
+                "path": self.path,
+                "payload": payload,
+                "headers": {
+                    key: self.headers.get(key)
+                    for key in (
+                        "Content-Type",
+                        "Idempotency-Key",
+                        "X-HookRelay-Signature",
+                    )
+                    if self.headers.get(key) is not None
+                },
+            }
+            with lock:
+                requests.append(record)
+            print(json.dumps(record), flush=True)
+            if self.path == "/rate-limit":
+                return self.respond(429, {"error": "intentional rate limit"})
+            return self.respond(500, {"error": "intentional test failure"})
+
         length = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(length)
         try:

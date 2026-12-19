@@ -50,6 +50,80 @@ class WorkerInstanceHeartbeatTests(APITestCase):
             previous,
         )
 
+    def test_heartbeat_records_valid_kafka_telemetry(self):
+        response = self.client.post(
+            self.url,
+            {
+                "instance_id": str(self.instance_id),
+                "kafka_status": "healthy",
+                "consumer_lag": 7,
+                "assigned_partitions": 2,
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200)
+        worker = WorkerInstance.objects.get(pk=self.instance_id)
+        self.assertEqual(worker.kafka_status, "healthy")
+        self.assertEqual(worker.consumer_lag, 7)
+        self.assertEqual(worker.assigned_partitions, 2)
+        self.assertIsNotNone(worker.kafka_metrics_at)
+
+    def test_heartbeat_rejects_invalid_healthy_kafka_telemetry(self):
+        for lag, partitions in [(-1, 1), (True, 1), (0, 0), (0, None)]:
+            with self.subTest(lag=lag, partitions=partitions):
+                response = self.client.post(
+                    self.url,
+                    {
+                        "instance_id": str(self.instance_id),
+                        "kafka_status": "healthy",
+                        "consumer_lag": lag,
+                        "assigned_partitions": partitions,
+                    },
+                    format="json",
+                )
+                self.assertEqual(response.status_code, 400)
+
+    def test_unavailable_telemetry_clears_old_lag(self):
+        WorkerInstance.objects.create(
+            instance_id=self.instance_id,
+            last_seen_at=timezone.now(),
+            kafka_status="healthy",
+            consumer_lag=4,
+            assigned_partitions=1,
+            kafka_metrics_at=timezone.now(),
+        )
+        response = self.client.post(
+            self.url,
+            {
+                "instance_id": str(self.instance_id),
+                "kafka_status": "unavailable",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 200)
+        worker = WorkerInstance.objects.get(pk=self.instance_id)
+        self.assertEqual(worker.kafka_status, "unavailable")
+        self.assertIsNone(worker.consumer_lag)
+        self.assertIsNone(worker.assigned_partitions)
+        self.assertIsNotNone(worker.kafka_metrics_at)
+
+    def test_legacy_heartbeat_preserves_existing_telemetry(self):
+        WorkerInstance.objects.create(
+            instance_id=self.instance_id,
+            last_seen_at=timezone.now() - timedelta(minutes=2),
+            kafka_status="healthy",
+            consumer_lag=4,
+            assigned_partitions=1,
+            kafka_metrics_at=timezone.now(),
+        )
+        response = self.client.post(
+            self.url, {"instance_id": str(self.instance_id)}, format="json"
+        )
+        self.assertEqual(response.status_code, 200)
+        worker = WorkerInstance.objects.get(pk=self.instance_id)
+        self.assertEqual(worker.kafka_status, "healthy")
+        self.assertEqual(worker.consumer_lag, 4)
+
     def test_missing_secret_is_rejected(self):
         self.client.credentials()
         response = self.client.post(

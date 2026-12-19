@@ -1,6 +1,6 @@
 from datetime import timedelta
 
-from django.db.models import Avg, Count, Exists, Min, OuterRef, Q
+from django.db.models import Avg, Count, Exists, Max, Min, OuterRef, Q, Sum
 from django.utils import timezone
 from rest_framework.response import Response
 
@@ -185,9 +185,51 @@ class PlatformHealthView(PlatformAdminAPIView):
 
         worker_cutoff = now - timedelta(seconds=30)
         known_workers = WorkerInstance.objects.count()
-        active_workers = WorkerInstance.objects.filter(
+        active_worker_query = WorkerInstance.objects.filter(
             last_seen_at__gte=worker_cutoff
-        ).count()
+        )
+        active_workers = active_worker_query.count()
+        fresh_healthy = Q(
+            kafka_status="healthy",
+            kafka_metrics_at__gte=worker_cutoff,
+            consumer_lag__isnull=False,
+            assigned_partitions__gt=0,
+        )
+        kafka_metrics = active_worker_query.aggregate(
+            healthy_worker_count=Count("instance_id", filter=fresh_healthy),
+            unavailable_worker_count=Count(
+                "instance_id",
+                filter=Q(
+                    kafka_status="unavailable",
+                    kafka_metrics_at__gte=worker_cutoff,
+                ),
+            ),
+            total_consumer_lag=Sum("consumer_lag", filter=fresh_healthy),
+            total_assigned_partitions=Sum(
+                "assigned_partitions", filter=fresh_healthy
+            ),
+            latest_kafka_metrics_at=Max(
+                "kafka_metrics_at", filter=fresh_healthy
+            ),
+        )
+        if (
+            active_workers > 0
+            and kafka_metrics["healthy_worker_count"] == active_workers
+        ):
+            kafka_status = "healthy"
+            consumer_lag = kafka_metrics["total_consumer_lag"]
+            assigned_partitions = kafka_metrics["total_assigned_partitions"]
+            latest_metrics_at = kafka_metrics["latest_kafka_metrics_at"]
+        elif kafka_metrics["unavailable_worker_count"]:
+            kafka_status = "unavailable"
+            consumer_lag = None
+            assigned_partitions = None
+            latest_metrics_at = None
+        else:
+            kafka_status = "unknown"
+            consumer_lag = None
+            assigned_partitions = None
+            latest_metrics_at = None
 
         # Keep the original top-level fields temporarily for compatibility.
         # New consumers should use all_time, activity_24h, and queue.
@@ -328,8 +370,9 @@ class PlatformHealthView(PlatformAdminAPIView):
                 "known_worker_instances": known_workers,
                 "active_worker_instances": active_workers,
                 "heartbeat_timeout_seconds": 30,
-                "kafka_status": "unknown",
-                "consumer_lag": None,
-                "note": "Kafka consumer-lag telemetry is not instrumented.",
+                "kafka_status": kafka_status,
+                "consumer_lag": consumer_lag,
+                "assigned_partitions": assigned_partitions,
+                "kafka_metrics_at": latest_metrics_at,
             },
         })

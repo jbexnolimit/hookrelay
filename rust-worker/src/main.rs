@@ -9,9 +9,11 @@ mod worker_heartbeat;
 use anyhow::{Context, Result};
 use config::Config;
 use reqwest::redirect::Policy;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
+use worker_heartbeat::{KafkaTelemetry, SharedKafkaTelemetry};
 
 fn build_internal_http_client(timeout: Duration) -> Result<reqwest::Client> {
     reqwest::Client::builder()
@@ -43,14 +45,17 @@ async fn main() -> Result<()> {
 
     info!(%instance_id, "Worker instance registered");
 
+    let telemetry: SharedKafkaTelemetry = Arc::new(RwLock::new(KafkaTelemetry::default()));
+
     let heartbeat_task = tokio::spawn(worker_heartbeat::run(
         http_client.clone(),
         config.django_api_base_url.clone(),
         config.worker_secret.clone(),
         instance_id,
+        telemetry.clone(),
     ));
 
-    let result = kafka_consumer::run(config, http_client).await;
+    let result = kafka_consumer::run(config, http_client, telemetry).await;
     heartbeat_task.abort();
     result
 }

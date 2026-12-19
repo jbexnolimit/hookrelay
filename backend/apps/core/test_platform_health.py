@@ -7,7 +7,7 @@ from django.test import override_settings
 from django.utils import timezone
 from rest_framework.test import APITestCase
 
-from apps.core.models import Client
+from apps.core.models import Client, WorkerInstance
 from apps.deliveries.models import Delivery, DeliveryAttempt, OutboxMessage
 from apps.events.models import Event
 from apps.webhooks.models import WebhookEndpoint
@@ -270,6 +270,74 @@ class PlatformHealthViewTests(APITestCase):
         self.assertEqual(data["infrastructure"]["worker_status"], "unknown")
         self.assertEqual(data["infrastructure"]["kafka_status"], "unknown")
         self.assertIsNone(data["infrastructure"]["consumer_lag"])
+
+    def test_aggregates_fresh_kafka_lag_across_active_workers(self):
+        now = timezone.now()
+        WorkerInstance.objects.create(
+            instance_id=uuid.uuid4(),
+            last_seen_at=now,
+            kafka_status="healthy",
+            consumer_lag=7,
+            assigned_partitions=2,
+            kafka_metrics_at=now,
+        )
+        WorkerInstance.objects.create(
+            instance_id=uuid.uuid4(),
+            last_seen_at=now,
+            kafka_status="healthy",
+            consumer_lag=3,
+            assigned_partitions=1,
+            kafka_metrics_at=now,
+        )
+
+        response, _ = self.get_health()
+        self.assertEqual(response.status_code, 200)
+        infrastructure = response.json()["infrastructure"]
+        self.assertEqual(infrastructure["kafka_status"], "healthy")
+        self.assertEqual(infrastructure["consumer_lag"], 10)
+        self.assertEqual(infrastructure["assigned_partitions"], 3)
+        self.assertIsNotNone(infrastructure["kafka_metrics_at"])
+
+    def test_stale_kafka_telemetry_is_unknown(self):
+        now = timezone.now()
+        WorkerInstance.objects.create(
+            instance_id=uuid.uuid4(),
+            last_seen_at=now,
+            kafka_status="healthy",
+            consumer_lag=12,
+            assigned_partitions=2,
+            kafka_metrics_at=now - timedelta(seconds=45),
+        )
+
+        response, _ = self.get_health()
+        self.assertEqual(response.status_code, 200)
+        infrastructure = response.json()["infrastructure"]
+        self.assertEqual(infrastructure["kafka_status"], "unknown")
+        self.assertIsNone(infrastructure["consumer_lag"])
+        self.assertIsNone(infrastructure["assigned_partitions"])
+        self.assertIsNone(infrastructure["kafka_metrics_at"])
+
+    def test_one_active_worker_without_fresh_metrics_makes_lag_unknown(self):
+        now = timezone.now()
+        WorkerInstance.objects.create(
+            instance_id=uuid.uuid4(),
+            last_seen_at=now,
+            kafka_status="healthy",
+            consumer_lag=5,
+            assigned_partitions=1,
+            kafka_metrics_at=now,
+        )
+        WorkerInstance.objects.create(
+            instance_id=uuid.uuid4(),
+            last_seen_at=now,
+        )
+
+        response, _ = self.get_health()
+        self.assertEqual(response.status_code, 200)
+        infrastructure = response.json()["infrastructure"]
+        self.assertEqual(infrastructure["kafka_status"], "unknown")
+        self.assertIsNone(infrastructure["consumer_lag"])
+        self.assertIsNone(infrastructure["assigned_partitions"])
 
     def test_stale_processing_excludes_pending_outbox_for_same_claim(self):
         workspace = self.workspace("health-stale")
