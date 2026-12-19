@@ -4,6 +4,7 @@ mod heartbeat;
 mod kafka_consumer;
 mod models;
 mod worker;
+mod worker_heartbeat;
 
 use anyhow::{Context, Result};
 use config::Config;
@@ -38,7 +39,20 @@ async fn main() -> Result<()> {
 
     info!("Starting HookRelay Rust worker");
 
-    kafka_consumer::run(config, http_client).await
+    let instance_id = uuid::Uuid::new_v4();
+
+    info!(%instance_id, "Worker instance registered");
+
+    let heartbeat_task = tokio::spawn(worker_heartbeat::run(
+        http_client.clone(),
+        config.django_api_base_url.clone(),
+        config.worker_secret.clone(),
+        instance_id,
+    ));
+
+    let result = kafka_consumer::run(config, http_client).await;
+    heartbeat_task.abort();
+    result
 }
 
 #[cfg(test)]

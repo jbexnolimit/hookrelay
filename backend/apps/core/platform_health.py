@@ -4,7 +4,7 @@ from django.db.models import Avg, Count, Exists, Min, OuterRef, Q
 from django.utils import timezone
 from rest_framework.response import Response
 
-from apps.core.models import Client
+from apps.core.models import Client, WorkerInstance
 from apps.core.platform_views import PlatformAdminAPIView
 from apps.deliveries.models import Delivery, DeliveryAttempt, OutboxMessage
 from apps.events.models import Event
@@ -183,6 +183,12 @@ class PlatformHealthView(PlatformAdminAPIView):
         oldest_outbox_at = outbox_counts["oldest_created_at"]
         average_response_time = attempt_metrics["average_response_time_ms"]
 
+        worker_cutoff = now - timedelta(seconds=30)
+        known_workers = WorkerInstance.objects.count()
+        active_workers = WorkerInstance.objects.filter(
+            last_seen_at__gte=worker_cutoff
+        ).count()
+
         # Keep the original top-level fields temporarily for compatibility.
         # New consumers should use all_time, activity_24h, and queue.
         return Response({
@@ -315,12 +321,15 @@ class PlatformHealthView(PlatformAdminAPIView):
                 ),
             },
             "infrastructure": {
-                "worker_status": "unknown",
+                "worker_status": (
+                    "healthy" if active_workers else
+                    "stale" if known_workers else "unknown"
+                ),
+                "known_worker_instances": known_workers,
+                "active_worker_instances": active_workers,
+                "heartbeat_timeout_seconds": 30,
                 "kafka_status": "unknown",
                 "consumer_lag": None,
-                "note": (
-                    "Worker heartbeat and Kafka consumer-lag telemetry "
-                    "are not instrumented."
-                ),
+                "note": "Kafka consumer-lag telemetry is not instrumented.",
             },
         })

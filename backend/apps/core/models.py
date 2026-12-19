@@ -93,3 +93,17 @@ class IntegrationCredential(models.Model):
 
     def __str__(self):
         return f"{self.name} ({self.client.client_no})"
+
+
+class WorkerInstance(models.Model):
+    """Last known heartbeat for a running HookRelay worker process."""
+
+    instance_id = models.UUIDField(primary_key=True, editable=False)
+    last_seen_at = models.DateTimeField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-last_seen_at"]
+
+    def __str__(self):
+        return f"Worker {self.instance_id}"
