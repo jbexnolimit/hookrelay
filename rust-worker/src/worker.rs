@@ -210,7 +210,40 @@ async fn build_webhook_client(
 }
 
 pub async fn process_delivery(client: &Client, config: &Config, task: &DeliveryTask) -> Result<()> {
-    process_delivery_with_policy(client, config, task, false).await
+    let opted_in =
+        std::env::var("HOOKRELAY_DEV_ALLOW_PRIVATE_WEBHOOK_DESTINATIONS").as_deref() == Ok("true");
+    let allow_private = opted_in
+        && Url::parse(&task.webhook_url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .is_some_and(|host| host.eq_ignore_ascii_case("mock-receiver"));
+    process_delivery_with_policy(client, config, task, allow_private).await
+}
+
+#[cfg(test)]
+mod private_destination_dev_policy_tests {
+    use reqwest::Url;
+
+    fn allowed(destination: &str, opted_in: bool) -> bool {
+        opted_in
+            && Url::parse(destination)
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_owned))
+                .is_some_and(|host| host.eq_ignore_ascii_case("mock-receiver"))
+    }
+
+    #[test]
+    fn requires_explicit_opt_in_for_mock_receiver() {
+        assert!(!allowed("http://mock-receiver:8080/test", false));
+        assert!(allowed("http://mock-receiver:8080/test", true));
+    }
+
+    #[test]
+    fn opt_in_does_not_allow_other_hosts_or_invalid_urls() {
+        assert!(!allowed("http://api:8000/test", true));
+        assert!(!allowed("http://example.com/test", true));
+        assert!(!allowed("not-a-url", true));
+    }
 }
 
 // Tests explicitly opt into loopback destinations for their local mock server.

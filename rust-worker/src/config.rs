@@ -55,13 +55,9 @@ impl Config {
             );
         }
 
-        let host = api_url.host_str().unwrap_or_default();
-        let local_http_allowed = host.eq_ignore_ascii_case("localhost")
-            || host.eq_ignore_ascii_case("localhost.")
-            || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
-        if api_url.scheme() != "https" && !local_http_allowed {
-            anyhow::bail!("DJANGO_API_BASE_URL must use HTTPS outside loopback development");
-        }
+        let allow_docker_dev_http =
+            env::var("DJANGO_API_ALLOW_INSECURE_HTTP").as_deref() == Ok("true");
+        validate_django_api_url(&api_url, allow_docker_dev_http)?;
 
         Ok(Self {
             kafka_brokers: env_or("KAFKA_BROKERS", "127.0.0.1:9092"),
@@ -74,6 +70,22 @@ impl Config {
             delivery_processing_timeout_seconds,
         })
     }
+}
+
+fn validate_django_api_url(url: &Url, allow_docker_dev_http: bool) -> Result<()> {
+    let host = url.host_str().unwrap_or_default();
+    let loopback_http_allowed = host.eq_ignore_ascii_case("localhost")
+        || host.eq_ignore_ascii_case("localhost.")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+
+    // Only the explicitly opted-in local Compose service may use plain HTTP.
+    let docker_dev_http_allowed = allow_docker_dev_http && host.eq_ignore_ascii_case("api");
+
+    if url.scheme() != "https" && !loopback_http_allowed && !docker_dev_http_allowed {
+        anyhow::bail!("DJANGO_API_BASE_URL must use HTTPS outside loopback development");
+    }
+
+    Ok(())
 }
 
 const MAX_DELIVERY_PROCESSING_TIMEOUT_SECONDS: u64 = 270;
@@ -93,6 +105,42 @@ fn validate_delivery_processing_timeout(seconds: u64) -> Result<u64> {
 
 fn env_or(key: &str, default: &str) -> String {
     env::var(key).unwrap_or_else(|_| default.to_string())
+}
+
+#[cfg(test)]
+mod django_api_url_tests {
+    use super::validate_django_api_url;
+    use reqwest::Url;
+
+    #[test]
+    fn allows_loopback_http_without_opt_in() {
+        let url = Url::parse("http://127.0.0.1:8001").unwrap();
+        assert!(validate_django_api_url(&url, false).is_ok());
+    }
+
+    #[test]
+    fn rejects_docker_http_without_opt_in() {
+        let url = Url::parse("http://api:8000").unwrap();
+        assert!(validate_django_api_url(&url, false).is_err());
+    }
+
+    #[test]
+    fn allows_docker_api_http_with_explicit_opt_in() {
+        let url = Url::parse("http://api:8000").unwrap();
+        assert!(validate_django_api_url(&url, true).is_ok());
+    }
+
+    #[test]
+    fn opt_in_does_not_allow_other_http_hosts() {
+        let url = Url::parse("http://example.com").unwrap();
+        assert!(validate_django_api_url(&url, true).is_err());
+    }
+
+    #[test]
+    fn allows_https_for_non_loopback_hosts() {
+        let url = Url::parse("https://api.example.com").unwrap();
+        assert!(validate_django_api_url(&url, false).is_ok());
+    }
 }
 
 #[cfg(test)]
