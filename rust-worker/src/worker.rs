@@ -5,15 +5,12 @@ use crate::webhook_client::build_webhook_client;
 use crate::webhook_support::{
     delivery_idempotency_key, read_bounded_response_body, webhook_signature,
 };
+use crate::worker_callback::report_delivery_result;
 
 use anyhow::{Context, Result};
 use reqwest::{Client, Url};
 use serde_json::json;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::time::sleep;
-use tracing::{info, warn};
-
-const CALLBACK_RETRY_SECONDS: u64 = 5;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 async fn fetch_signing_secret(
     client: &Client,
@@ -194,69 +191,8 @@ async fn process_delivery_with_policy(
         },
     };
 
-    // Internal Django requests deliberately use the separate internal client.
-    let callback_url = format!(
-        "{}/api/deliveries/{}/result/",
-        config.django_api_base_url.trim_end_matches('/'),
-        task.delivery_id,
-    );
-
-    let callback_started = Instant::now();
-    let mut callback_attempt: u64 = 0;
-
-    loop {
-        if !wait_for_active_claim(client, config, task).await {
-            return Ok(());
-        }
-
-        callback_attempt += 1;
-
-        match client
-            .post(&callback_url)
-            .header("X-HookRelay-Worker-Secret", &config.worker_secret)
-            .json(&result)
-            .send()
-            .await
-        {
-            Ok(response) if response.status().is_success() => {
-                info!(
-                    delivery_id = task.delivery_id,
-                    event_id = task.event_id,
-                    success = result.success,
-                    http_status = ?result.http_status_code,
-                    callback_attempt,
-                    callback_total_elapsed_ms = callback_started.elapsed().as_millis() as u64,
-                    "Delivery result recorded by Django"
-                );
-
-                return Ok(());
-            }
-            Ok(response) => {
-                let status = response.status();
-                let body = read_bounded_response_body(response).await;
-
-                warn!(
-                    delivery_id = task.delivery_id,
-                    callback_attempt,
-                    callback_total_elapsed_ms = callback_started.elapsed().as_millis() as u64,
-                    status = %status,
-                    response = %body,
-                    "Django rejected the delivery result; will retry"
-                );
-            }
-            Err(error) => {
-                warn!(
-                    delivery_id = task.delivery_id,
-                    callback_attempt,
-                    callback_total_elapsed_ms = callback_started.elapsed().as_millis() as u64,
-                    error = %error,
-                    "Could not report delivery result to Django; will retry"
-                );
-            }
-        }
-
-        sleep(Duration::from_secs(CALLBACK_RETRY_SECONDS)).await;
-    }
+    report_delivery_result(client, config, task, &result).await?;
+    Ok(())
 }
 
 #[cfg(test)]

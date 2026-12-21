@@ -7,6 +7,7 @@ mod models;
 mod webhook_client;
 mod webhook_support;
 mod worker;
+mod worker_callback;
 mod worker_heartbeat;
 mod worker_shutdown;
 
