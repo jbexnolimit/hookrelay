@@ -70,10 +70,14 @@ services:
       DB_USER: hookrelay_docker_user
       DJANGO_DEBUG: "1"
       DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1,api
+      GATEKEEPER_URL: http://gatekeeper:8001
       KAFKA_BOOTSTRAP_SERVERS: kafka:29092
       KAFKA_DELIVERY_TOPIC: hookrelay.delivery-tasks
     ports:
       - "127.0.0.1:18001:8000"
+    networks:
+      - default
+      - shared_auth
     depends_on:
       postgres:
         condition: service_healthy
@@ -136,3 +140,9 @@ services:
 volumes:
   hookrelay_dev_postgres_data:
   hookrelay_dev_kafka_data:
+
+networks:
+  default: {}
+  shared_auth:
+    external: true
+    name: app_auth_shared

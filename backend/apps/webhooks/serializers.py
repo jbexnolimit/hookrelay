@@ -6,6 +6,7 @@ from .models import WebhookEndpoint
 
 
 class WebhookEndpointSerializer(serializers.ModelSerializer):
+    url = serializers.CharField(max_length=1000)
     event_types = serializers.ListField(
         child=serializers.CharField(max_length=100, allow_blank=False),
         allow_empty=True,

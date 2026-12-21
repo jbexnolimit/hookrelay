@@ -297,7 +297,7 @@ class PlatformCredentialListCreateView(PlatformAdminAPIView):
         result = credential_payload(credential)
         result["token"] = token
         result["token_notice"] = (
-            "Copy this token now. It will not be shown again."
+            "Store securely. Authorized workspace administrators can reveal active credentials."
         )
         return Response(result, status=status.HTTP_201_CREATED)
 

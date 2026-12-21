@@ -18,7 +18,7 @@ from rest_framework.exceptions import (
     PermissionDenied,
 )
 
-from apps.core.models import IntegrationCredential
+from apps.core.models import Client, IntegrationCredential
 
 
 class IntegrationCredentialAuthentication(BaseAuthentication):
@@ -177,6 +177,17 @@ class GatekeeperUser:
         return self.email
 
 
+@dataclass(frozen=True)
+class PlatformTenantAccess:
+    """Read-only platform-admin context for a selected active tenant."""
+
+    client: Client
+
+    @property
+    def client_id(self):
+        return self.client.pk
+
+
 class GatekeeperUserAuthentication(BaseAuthentication):
     """Authenticate a Gatekeeper user and resolve their client membership."""
 
@@ -272,9 +283,29 @@ class GatekeeperUserAuthentication(BaseAuthentication):
             try:
                 membership = memberships.get(client_id=selected_client_id)
             except ClientMembership.DoesNotExist:
-                raise PermissionDenied(
-                    "You do not have an active membership for the selected client."
-                ) from None
+                # Membership remains the normal access path. A platform admin
+                # may inspect another active tenant, but only after Gatekeeper
+                # validates the reserved permission against this identity.
+                if not check_gatekeeper_permission(
+                    _token,
+                    "hookrelay.platform_admin",
+                    user.id,
+                ):
+                    raise PermissionDenied(
+                        "You do not have an active membership for the selected client."
+                    ) from None
+
+                try:
+                    client = Client.objects.get(
+                        pk=selected_client_id,
+                        is_active=True,
+                    )
+                except Client.DoesNotExist:
+                    raise PermissionDenied(
+                        "The selected HookRelay client is unavailable."
+                    ) from None
+
+                return user, PlatformTenantAccess(client=client)
 
             return user, membership
 
@@ -331,7 +362,7 @@ class HasPlatformAdminAccess(BasePermission):
 
 
 class HasClientAccess(BasePermission):
-    """Allow active memberships and existing active integration credentials."""
+    """Allow active memberships, platform read contexts, and credentials."""
 
     def has_permission(self, request, view):
         auth = request.auth
@@ -340,6 +371,9 @@ class HasClientAccess(BasePermission):
             return auth.is_active and auth.client.is_active
 
         from apps.core.models import ClientMembership
+
+        if isinstance(auth, PlatformTenantAccess):
+            return auth.client.is_active
 
         return (
             isinstance(auth, ClientMembership)

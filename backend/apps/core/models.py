@@ -83,6 +83,7 @@ class IntegrationCredential(models.Model):
     name = models.CharField(max_length=100)
     key_prefix = models.CharField(max_length=12, db_index=True)
     secret_hash = models.CharField(max_length=64, unique=True)
+    encrypted_token = models.TextField(blank=True, default="")
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
     last_used_at = models.DateTimeField(null=True, blank=True)

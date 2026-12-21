@@ -15,8 +15,12 @@ from rest_framework.test import APIRequestFactory
 from apps.core.authentication import (
     GatekeeperPlatformAdminAuthentication,
     GatekeeperUnavailable,
+    GatekeeperUser,
     GatekeeperUserAuthentication,
+    HasClientAccess,
+    HasClientWriteAccess,
     IntegrationCredentialAuthentication,
+    PlatformTenantAccess,
 )
 from apps.core.models import Client, ClientMembership, IntegrationCredential
 
@@ -235,6 +239,71 @@ class GatekeeperUserAuthenticationTests(TestCase):
             )
 
     @override_settings(GATEKEEPER_URL="http://127.0.0.1:8003")
+    def test_platform_admin_can_select_active_client_without_membership(self):
+        other_client = Client.objects.create(
+            client_no="gatekeeper-auth-platform-selected",
+            name="Platform Selected Client",
+            email="platform-selected@example.com",
+        )
+        self.mock_gatekeeper_identity()
+
+        with patch(
+            "apps.core.authentication.check_gatekeeper_permission",
+            return_value=True,
+        ) as permission_check:
+            user, tenant_access = self.authentication.authenticate(
+                self.make_request(self.token, selected_client=other_client.pk)
+            )
+
+        self.assertEqual(user.id, self.user_id)
+        self.assertIsInstance(tenant_access, PlatformTenantAccess)
+        self.assertEqual(tenant_access.client_id, other_client.pk)
+        permission_check.assert_called_once_with(
+            self.token, "hookrelay.platform_admin", self.user_id
+        )
+
+    @override_settings(GATEKEEPER_URL="http://127.0.0.1:8003")
+    def test_non_platform_user_cannot_select_client_without_membership(self):
+        other_client = Client.objects.create(
+            client_no="gatekeeper-auth-platform-denied",
+            name="Platform Denied Client",
+            email="platform-denied@example.com",
+        )
+        self.mock_gatekeeper_identity()
+
+        with patch(
+            "apps.core.authentication.check_gatekeeper_permission",
+            return_value=False,
+        ):
+            with self.assertRaisesMessage(
+                PermissionDenied, "You do not have an active membership"
+            ):
+                self.authentication.authenticate(
+                    self.make_request(self.token, selected_client=other_client.pk)
+                )
+
+    @override_settings(GATEKEEPER_URL="http://127.0.0.1:8003")
+    def test_platform_admin_cannot_select_inactive_client(self):
+        other_client = Client.objects.create(
+            client_no="gatekeeper-auth-platform-inactive",
+            name="Inactive Platform Client",
+            email="inactive-platform@example.com",
+            is_active=False,
+        )
+        self.mock_gatekeeper_identity()
+
+        with patch(
+            "apps.core.authentication.check_gatekeeper_permission",
+            return_value=True,
+        ):
+            with self.assertRaisesMessage(
+                PermissionDenied, "selected HookRelay client is unavailable"
+            ):
+                self.authentication.authenticate(
+                    self.make_request(self.token, selected_client=other_client.pk)
+                )
+
+    @override_settings(GATEKEEPER_URL="http://127.0.0.1:8003")
     def test_invalid_client_selection_is_denied(self):
         self.mock_gatekeeper_identity()
 
@@ -332,6 +401,42 @@ class GatekeeperUserAuthenticationTests(TestCase):
         self.assertIsNone(
             self.authentication.authenticate(self.make_request())
         )
+
+class PlatformTenantPermissionTests(TestCase):
+    def setUp(self):
+        self.client_record = Client.objects.create(
+            client_no="platform-tenant-permission-test",
+            name="Platform Tenant Permission Test",
+            email="platform-tenant-permission@example.com",
+        )
+        self.tenant_access = PlatformTenantAccess(client=self.client_record)
+
+    def test_platform_tenant_context_allows_reads(self):
+        request = type("RequestContext", (), {
+            "auth": self.tenant_access, "method": "GET"
+        })()
+        self.assertTrue(HasClientAccess().has_permission(request, None))
+        self.assertTrue(HasClientWriteAccess().has_permission(request, None))
+
+    def test_platform_tenant_context_denies_writes(self):
+        for method in ("POST", "PUT", "PATCH", "DELETE"):
+            with self.subTest(method=method):
+                request = type("RequestContext", (), {
+                    "auth": self.tenant_access, "method": method
+                })()
+                self.assertFalse(
+                    HasClientWriteAccess().has_permission(request, None)
+                )
+
+    def test_inactive_platform_tenant_fails_client_access(self):
+        self.client_record.is_active = False
+        self.client_record.save(update_fields=["is_active"])
+        request = type("RequestContext", (), {
+            "auth": self.tenant_access, "method": "GET"
+        })()
+        self.assertFalse(HasClientAccess().has_permission(request, None))
+        self.assertFalse(HasClientWriteAccess().has_permission(request, None))
+
 
 class GatekeeperPermissionClientTests(TestCase):
     user_id = "11111111-1111-4111-8111-111111111111"

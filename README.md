@@ -706,9 +706,21 @@ Platform administration endpoints require a Gatekeeper bearer token with the
 
 Membership roles are `admin`, `operator`, and `viewer`. Membership creation accepts
 an existing Gatekeeper user's UUID; account registration remains a Gatekeeper
-responsibility. Platform credential listing returns metadata only. Creating a
-credential returns its plaintext token once; the caller must store it securely.
-Revocation disables the credential.
+responsibility. An identity may have only one active workspace membership at a
+time. Platform administrators can switch between active clients; platform access
+does not automatically grant workspace-team access.
+
+Credential listings return metadata only. Creation and rotation return plaintext
+tokens. Active credentials with encrypted token storage can be revealed by
+authorized workspace or platform administrators. Reveal requests are authorized
+server-side and scoped to the selected client. Rotation immediately revokes the
+selected old key. Existing credentials without encrypted token data must be rotated.
+
+Configure `HOOKRELAY_CREDENTIAL_ENCRYPTION_KEY` in the backend environment using
+a valid Fernet key generated securely with
+`cryptography.fernet.Fernet.generate_key()`. Never commit or log this key. Keep it
+stable across restarts and deployments and maintain a secure backup. Losing or
+changing it without planned re-encryption makes stored credential tokens unreadable.
 
 ### Migration and rollout notes
 
