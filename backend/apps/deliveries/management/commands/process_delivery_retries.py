@@ -1,5 +1,4 @@
 import logging
-import uuid
 from datetime import timedelta
 
 from django.core.management.base import BaseCommand
@@ -7,8 +6,8 @@ from django.db import transaction
 from django.db.models import Exists, F, OuterRef, Q
 from django.utils import timezone
 
+from apps.deliveries.claims import claim_delivery_for_publication
 from apps.deliveries.models import Delivery, OutboxMessage
-from apps.deliveries.outbox import enqueue_delivery_task
 
 logger = logging.getLogger(__name__)
 
@@ -158,21 +157,8 @@ class Command(BaseCommand):
                     if delivery is None:
                         continue
 
-                    claim_token = uuid.uuid4()
-                    delivery.status = Delivery.Status.PROCESSING
-                    delivery.claim_token = claim_token
-                    delivery.worker_heartbeat_at = timezone.now()
-                    delivery.save(
-                        update_fields=[
-                            "status",
-                            "claim_token",
-                            "worker_heartbeat_at",
-                            "updated_at",
-                        ]
-                    )
-
-                    # Persist the task in the same transaction as the claim.
-                    enqueue_delivery_task(delivery, claim_token)
+                    # Persist the claim and task in this transaction.
+                    claim_delivery_for_publication(delivery)
 
                 queued += 1
                 self.stdout.write(

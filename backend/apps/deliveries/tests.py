@@ -162,8 +162,7 @@ class DeliveryRetryCommandTests(TestCase):
 
     def test_outbox_creation_failure_rolls_back_retry_claim(self):
         with patch(
-            "apps.deliveries.management.commands.process_delivery_retries."
-            "enqueue_delivery_task",
+            "apps.deliveries.claims.enqueue_delivery_task",
             side_effect=RuntimeError("Database unavailable"),
         ):
             self.run_processor()
@@ -906,7 +905,7 @@ class ManualDeliveryRetryTests(TestCase):
 
     def test_outbox_creation_failure_rolls_back_manual_retry(self):
         with patch(
-            "apps.deliveries.views.enqueue_delivery_task",
+            "apps.deliveries.claims.enqueue_delivery_task",
             side_effect=RuntimeError("Database unavailable"),
         ):
             with self.assertRaises(RuntimeError):

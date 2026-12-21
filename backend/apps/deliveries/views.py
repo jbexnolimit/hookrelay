@@ -1,5 +1,4 @@
 import logging
-import uuid
 
 from django.core.exceptions import ImproperlyConfigured
 from django.db import transaction
@@ -16,7 +15,7 @@ from apps.core.authentication import (
 from .permissions import WorkerSecretPermission
 from rest_framework.response import Response
 
-from .outbox import enqueue_delivery_task
+from .claims import claim_delivery_for_publication
 
 from .models import Delivery, DeliveryAttempt
 from .retry import schedule_retry
@@ -111,23 +110,7 @@ class DeliveryViewSet(
                     status=status.HTTP_409_CONFLICT,
                 )
 
-            claim_token = uuid.uuid4()
-            delivery.status = Delivery.Status.PROCESSING
-            delivery.claim_token = claim_token
-            delivery.worker_heartbeat_at = timezone.now()
-            delivery.next_retry_at = None
-            delivery.last_error = ""
-            delivery.save(
-                update_fields=[
-                    "status",
-                    "claim_token",
-                    "worker_heartbeat_at",
-                    "next_retry_at",
-                    "last_error",
-                    "updated_at",
-                ]
-            )
-            enqueue_delivery_task(delivery, claim_token)
+            claim_delivery_for_publication(delivery, clear_retry_state=True)
 
         delivery.refresh_from_db()
 

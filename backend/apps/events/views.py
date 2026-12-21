@@ -1,7 +1,4 @@
-import uuid
-
 from django.db import transaction
-from django.utils import timezone
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.permissions import AllowAny
@@ -12,8 +9,8 @@ from apps.core.authentication import (
     HasClientWriteAccess,
     IntegrationCredentialAuthentication,
 )
+from apps.deliveries.claims import claim_delivery_for_publication
 from apps.deliveries.models import Delivery
-from apps.deliveries.outbox import enqueue_delivery_task
 from apps.deliveries.serializers import DeliverySerializer
 from apps.webhooks.models import WebhookEndpoint
 
@@ -115,19 +112,7 @@ class EventViewSet(
             )
 
             for delivery in deliveries:
-                claim_token = uuid.uuid4()
-                delivery.status = Delivery.Status.PROCESSING
-                delivery.claim_token = claim_token
-                delivery.worker_heartbeat_at = timezone.now()
-                delivery.save(
-                    update_fields=[
-                        "status",
-                        "claim_token",
-                        "worker_heartbeat_at",
-                        "updated_at",
-                    ]
-                )
-                enqueue_delivery_task(delivery, claim_token)
+                claim_delivery_for_publication(delivery)
 
         # The transaction has committed. Read the final delivery state.
         deliveries = list(
