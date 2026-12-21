@@ -621,6 +621,36 @@ class DeliveryResultCallbackTests(TestCase):
             0,
         )
 
+    def test_callback_at_attempt_limit_is_ignored(self):
+        self.delivery.attempt_count = self.delivery.max_attempts
+        self.delivery.save(update_fields=["attempt_count"])
+
+        response = self.client.post(
+            self.url,
+            {
+                "attempt_id": str(uuid.uuid4()),
+                "claim_token": str(self.delivery.claim_token),
+                "success": False,
+                "http_status_code": 500,
+                "error_message": "Late worker result",
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(response.data["attempt"])
+        self.assertIn("Maximum automatic attempts reached", response.data["message"])
+
+        self.delivery.refresh_from_db()
+        self.assertEqual(self.delivery.status, Delivery.Status.FAILED)
+        self.assertEqual(self.delivery.attempt_count, self.delivery.max_attempts)
+        self.assertIsNone(self.delivery.claim_token)
+        self.assertIsNone(self.delivery.next_retry_at)
+        self.assertEqual(
+            DeliveryAttempt.objects.filter(delivery=self.delivery).count(),
+            0,
+        )
+
     def test_late_callback_does_not_change_failed_delivery(self):
         self.delivery.status = Delivery.Status.FAILED
         self.delivery.attempt_count = 5
@@ -862,6 +892,9 @@ class ManualDeliveryRetryTests(TestCase):
         self.assertEqual(OutboxMessage.objects.count(), 0)
 
     def test_failed_delivery_can_be_queued_for_manual_retry(self):
+        self.delivery.attempt_count = 4
+        self.delivery.save(update_fields=["attempt_count"])
+
         response = self.client.post(self.url, {}, format="json")
 
         self.assertEqual(response.status_code, 202)
@@ -875,7 +908,7 @@ class ManualDeliveryRetryTests(TestCase):
             self.delivery.status,
             Delivery.Status.PROCESSING,
         )
-        self.assertEqual(self.delivery.attempt_count, 5)
+        self.assertEqual(self.delivery.attempt_count, 4)
         self.assertIsNone(self.delivery.next_retry_at)
         self.assertEqual(self.delivery.last_error, "")
         self.assertIsNotNone(self.delivery.claim_token)
@@ -887,6 +920,24 @@ class ManualDeliveryRetryTests(TestCase):
             outbox.task_payload["delivery_id"],
             self.delivery.pk,
         )
+
+    def test_exhausted_delivery_cannot_be_manually_retried(self):
+        response = self.client.post(self.url, {}, format="json")
+
+        self.assertEqual(response.status_code, 409)
+        self.assertIn(
+            "Maximum automatic attempts reached",
+            response.data["message"],
+        )
+
+        self.delivery.refresh_from_db()
+        self.assertEqual(self.delivery.status, Delivery.Status.FAILED)
+        self.assertEqual(
+            self.delivery.attempt_count,
+            self.delivery.max_attempts,
+        )
+        self.assertIsNone(self.delivery.claim_token)
+        self.assertEqual(OutboxMessage.objects.count(), 0)
 
     def test_non_failed_delivery_cannot_be_retried(self):
         self.delivery.status = Delivery.Status.DELIVERED

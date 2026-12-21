@@ -113,6 +113,20 @@ class OutboxDispatchTests(TestCase):
         )
         publish_mock.assert_not_called()
 
+    @patch("apps.deliveries.management.commands.dispatch_outbox.publish_outbox_payload")
+    def test_exhausted_delivery_is_not_published(self, publish_mock):
+        self.delivery.attempt_count = self.delivery.max_attempts
+        self.delivery.save(update_fields=["attempt_count"])
+
+        call_command("dispatch_outbox")
+
+        self.delivery.refresh_from_db()
+        self.outbox.refresh_from_db()
+        self.assertEqual(self.delivery.status, Delivery.Status.FAILED)
+        self.assertIsNone(self.delivery.claim_token)
+        self.assertEqual(self.outbox.status, OutboxMessage.Status.SUPERSEDED)
+        publish_mock.assert_not_called()
+
     def test_enqueue_requires_a_current_processing_claim(self):
         self.delivery.status = Delivery.Status.QUEUED
         self.delivery.save(update_fields=["status"])

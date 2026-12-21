@@ -82,16 +82,48 @@ class Command(BaseCommand):
                 if message is None:
                     break
 
-                delivery = Delivery.objects.filter(
-                    pk=message.delivery_id,
-                    status=Delivery.Status.PROCESSING,
-                    claim_token=message.claim_token,
-                ).exists()
+                delivery = (
+                    Delivery.objects.select_for_update()
+                    .filter(
+                        pk=message.delivery_id,
+                        status=Delivery.Status.PROCESSING,
+                        claim_token=message.claim_token,
+                    )
+                    .first()
+                )
 
-                if not delivery:
+                if delivery is None:
                     message.status = OutboxMessage.Status.SUPERSEDED
                     message.last_error = (
                         "Delivery claim is no longer current."
+                    )
+                    message.save(update_fields=["status", "last_error"])
+                    superseded += 1
+                    inspected += 1
+                    continue
+
+                if delivery.attempt_count >= delivery.max_attempts:
+                    delivery.status = Delivery.Status.FAILED
+                    delivery.next_retry_at = None
+                    delivery.claim_token = None
+                    delivery.worker_heartbeat_at = None
+                    delivery.last_error = (
+                        "Maximum automatic attempts reached."
+                    )
+                    delivery.save(
+                        update_fields=[
+                            "status",
+                            "next_retry_at",
+                            "claim_token",
+                            "worker_heartbeat_at",
+                            "last_error",
+                            "updated_at",
+                        ]
+                    )
+
+                    message.status = OutboxMessage.Status.SUPERSEDED
+                    message.last_error = (
+                        "Delivery has reached its maximum attempt limit."
                     )
                     message.save(update_fields=["status", "last_error"])
                     superseded += 1

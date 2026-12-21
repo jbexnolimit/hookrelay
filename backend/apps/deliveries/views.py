@@ -110,6 +110,17 @@ class DeliveryViewSet(
                     status=status.HTTP_409_CONFLICT,
                 )
 
+            if delivery.attempt_count >= delivery.max_attempts:
+                return Response(
+                    {
+                        "message": (
+                            "Maximum automatic attempts reached; "
+                            "delivery cannot be retried."
+                        )
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+
             claim_delivery_for_publication(delivery, clear_retry_state=True)
 
         delivery.refresh_from_db()
@@ -285,6 +296,32 @@ class DeliveryViewSet(
                     {
                         "message": (
                             "Delivery claim is no longer current; "
+                            "callback ignored."
+                        ),
+                        "delivery": DeliverySerializer(delivery).data,
+                        "attempt": None,
+                    },
+                    status=status.HTTP_200_OK,
+                )
+
+            if delivery.attempt_count >= delivery.max_attempts:
+                delivery.status = Delivery.Status.FAILED
+                delivery.next_retry_at = None
+                delivery.claim_token = None
+                delivery.worker_heartbeat_at = None
+                delivery.save(
+                    update_fields=[
+                        "status",
+                        "next_retry_at",
+                        "claim_token",
+                        "worker_heartbeat_at",
+                        "updated_at",
+                    ]
+                )
+                return Response(
+                    {
+                        "message": (
+                            "Maximum automatic attempts reached; "
                             "callback ignored."
                         ),
                         "delivery": DeliverySerializer(delivery).data,
