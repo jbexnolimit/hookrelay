@@ -2,7 +2,10 @@ mod config;
 mod dlq;
 mod heartbeat;
 mod kafka_consumer;
+mod kafka_telemetry;
 mod models;
+mod webhook_client;
+mod webhook_support;
 mod worker;
 mod worker_heartbeat;
 

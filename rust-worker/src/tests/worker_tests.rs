@@ -1,13 +1,11 @@
-use super::{
-    MAX_RESPONSE_BODY_CHARS, build_webhook_client, is_public_ip, read_bounded_response_body,
-    truncate_response_body, webhook_signature,
-};
-use super::{
-    delivery_idempotency_key,
-    process_delivery_allow_private_destinations_for_test as process_delivery,
-};
+use super::process_delivery_allow_private_destinations_for_test as process_delivery;
 use crate::config::Config;
 use crate::models::DeliveryTask;
+use crate::webhook_client::{build_webhook_client, is_public_ip};
+use crate::webhook_support::{
+    MAX_RESPONSE_BODY_CHARS, delivery_idempotency_key, read_bounded_response_body,
+    truncate_response_body, webhook_signature,
+};
 use reqwest::Client;
 use serde_json::json;
 use std::time::Duration;
@@ -45,6 +43,23 @@ async fn read_http_request(stream: &mut TcpStream) -> String {
     }
 
     String::from_utf8_lossy(&data).into_owned()
+}
+
+fn assert_worker_secret_header(request: &str) {
+    let (headers, _) = request
+        .split_once("\r\n\r\n")
+        .expect("internal request must contain HTTP headers");
+    let expected = "test-worker-secret-that-is-at-least-32-bytes";
+
+    assert!(
+        headers.lines().any(|line| {
+            let Some((name, value)) = line.split_once(':') else {
+                return false;
+            };
+            name.eq_ignore_ascii_case("X-HookRelay-Worker-Secret") && value.trim() == expected
+        }),
+        "internal request must contain the expected worker-secret header"
+    );
 }
 
 async fn respond_ok(stream: &mut TcpStream) {
@@ -135,6 +150,11 @@ async fn webhook_request_sends_stable_idempotency_key() {
     assert!(requests[2].contains("POST /receiver "));
     assert!(requests[3].contains("/api/deliveries/42/heartbeat/"));
     assert!(requests[4].contains("/api/deliveries/42/result/"));
+
+    // Every internal callback must authenticate with the dedicated worker secret.
+    for index in [0, 1, 3, 4] {
+        assert_worker_secret_header(&requests[index]);
+    }
 
     let webhook_request = &requests[2];
     let (headers, body) = webhook_request

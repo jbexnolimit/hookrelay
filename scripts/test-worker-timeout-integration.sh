@@ -153,6 +153,10 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(200, {"active": True})
             return
 
+        if self.path.endswith("/signing-secret/"):
+            self.respond(200, {"signing_secret": "test-signing-secret"})
+            return
+
         if self.path == "/webhook":
             key = self.headers.get("Idempotency-Key", "")
             with lock:
@@ -200,6 +204,12 @@ done
 [[ -s "${TMP_DIR}/port" ]] || fail "Mock HTTP server did not start"
 MOCK_PORT="$(cat "${TMP_DIR}/port")"
 API_BASE="http://127.0.0.1:${MOCK_PORT}"
+WEBHOOK_URL="http://mock-receiver:${MOCK_PORT}/webhook"
+HOST_ALIAS_FILE="${TMP_DIR}/hostaliases"
+printf 'mock-receiver localhost\n' > "${HOST_ALIAS_FILE}"
+if ! HOSTALIASES="${HOST_ALIAS_FILE}" getent hosts mock-receiver >/dev/null; then
+    fail "HOSTALIASES could not resolve mock-receiver; refusing to run the integration test"
+fi
 
 cd "${ROOT_DIR}/rust-worker"
 cargo build --quiet
@@ -210,7 +220,7 @@ WORKER_BIN="${ROOT_DIR}/rust-worker/target/debug/rust-worker"
 CLAIM_TOKEN="$(python3 -c 'import uuid; print(uuid.uuid4())')"
 
 TASK_JSON="$(
-    python3 - "${CLAIM_TOKEN}" "${API_BASE}" <<'PY'
+    python3 - "${CLAIM_TOKEN}" "${API_BASE}" "${WEBHOOK_URL}" <<'PY'
 import json
 import sys
 
@@ -220,7 +230,7 @@ print(json.dumps({
     "event_id": 7001,
     "event_type": "timeout.integration.test",
     "payload": {"test": "processing-timeout"},
-    "webhook_url": sys.argv[2] + "/webhook",
+    "webhook_url": sys.argv[3],
 }))
 PY
 )"
@@ -240,6 +250,8 @@ KAFKA_TOPIC="${SOURCE_TOPIC}" \
 KAFKA_GROUP_ID="${GROUP_ID}" \
 KAFKA_DLQ_TOPIC="${DLQ_TOPIC}" \
 DJANGO_API_BASE_URL="${API_BASE}" \
+HOSTALIASES="${HOST_ALIAS_FILE}" \
+HOOKRELAY_DEV_ALLOW_PRIVATE_WEBHOOK_DESTINATIONS=true \
 HTTP_TIMEOUT_SECONDS=10 \
 DELIVERY_PROCESSING_TIMEOUT_SECONDS=3 \
 RUST_LOG=info \
