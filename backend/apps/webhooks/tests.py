@@ -6,6 +6,8 @@ from apps.core.models import Client
 from rest_framework.test import APIClient
 
 from apps.webhooks.models import WebhookEndpoint
+from apps.deliveries.models import Delivery
+from apps.events.models import Event
 from apps.webhooks.signing import decrypt_signing_secret, verify_webhook_signature
 
 
@@ -205,6 +207,91 @@ class WebhookEndpointURLValidationTests(TestCase):
         self.assertEqual(response.status_code, 201)
         endpoint = WebhookEndpoint.objects.get(pk=response.data["id"])
         self.assertEqual(endpoint.client_id, self.tenant.pk)
+
+
+class WebhookEndpointDeliveryCountsTests(TestCase):
+    def setUp(self):
+        self.api = APIClient()
+        self.tenant = Client.objects.create(
+            client_no="delivery-counts-tenant",
+            name="Delivery Counts Tenant",
+            email="delivery-counts@example.com",
+        )
+        _, token = issue_integration_credential(
+            self.tenant, "delivery-counts-tests"
+        )
+        self.api.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+
+        self.endpoint = WebhookEndpoint.objects.create(
+            client=self.tenant,
+            slug="counts-endpoint",
+            name="Counts Endpoint",
+            url="https://example.com/counts",
+            event_types=["order.created"],
+        )
+
+    def add_delivery(self, client, endpoint, status_value):
+        event = Event.objects.create(
+            client=client,
+            event_type="order.created",
+            payload={},
+        )
+        return Delivery.objects.create(
+            event=event,
+            endpoint=endpoint,
+            status=status_value,
+        )
+
+    def test_counts_statuses_and_total_for_authenticated_tenant(self):
+        self.add_delivery(self.tenant, self.endpoint, Delivery.Status.DELIVERED)
+        self.add_delivery(self.tenant, self.endpoint, Delivery.Status.FAILED)
+        self.add_delivery(self.tenant, self.endpoint, Delivery.Status.QUEUED)
+        self.add_delivery(self.tenant, self.endpoint, Delivery.Status.PROCESSING)
+
+        response = self.api.get("/api/webhooks/delivery-counts/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["total_deliveries"], 4)
+        self.assertEqual(len(response.data["counts"]), 1)
+        self.assertEqual(
+            response.data["counts"][0],
+            {
+                "endpoint_id": self.endpoint.pk,
+                "total": 4,
+                "delivered": 1,
+                "failed": 1,
+                "in_progress": 2,
+            },
+        )
+
+    def test_counts_exclude_other_tenants(self):
+        other = Client.objects.create(
+            client_no="delivery-counts-other",
+            name="Other Counts Tenant",
+            email="delivery-counts-other@example.com",
+        )
+        other_endpoint = WebhookEndpoint.objects.create(
+            client=other,
+            slug="other-counts-endpoint",
+            name="Other Counts Endpoint",
+            url="https://other.example.com/counts",
+            event_types=["order.created"],
+        )
+        self.add_delivery(other, other_endpoint, Delivery.Status.FAILED)
+        self.add_delivery(self.tenant, self.endpoint, Delivery.Status.DELIVERED)
+
+        response = self.api.get("/api/webhooks/delivery-counts/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["total_deliveries"], 1)
+        self.assertEqual(
+            [row["endpoint_id"] for row in response.data["counts"]],
+            [self.endpoint.pk],
+        )
+
+    def test_anonymous_cannot_access_delivery_counts(self):
+        response = APIClient().get("/api/webhooks/delivery-counts/")
+        self.assertIn(response.status_code, (401, 403))
 
 
 @override_settings(

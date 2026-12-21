@@ -233,10 +233,14 @@ class GatekeeperUserAuthenticationTests(TestCase):
         )
         self.mock_gatekeeper_identity()
 
-        with self.assertRaises(PermissionDenied):
-            self.authentication.authenticate(
-                self.make_request(self.token, selected_client=other_client.pk)
-            )
+        with patch(
+            "apps.core.authentication.check_gatekeeper_permission",
+            return_value=False,
+        ):
+            with self.assertRaises(PermissionDenied):
+                self.authentication.authenticate(
+                    self.make_request(self.token, selected_client=other_client.pk)
+                )
 
     @override_settings(GATEKEEPER_URL="http://127.0.0.1:8003")
     def test_platform_admin_can_select_active_client_without_membership(self):

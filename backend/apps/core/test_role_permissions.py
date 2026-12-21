@@ -87,6 +87,9 @@ class ClientRoleAPITests(TestCase):
             {"name": "Viewer must not rename this"},
             format="json",
         )
+        delete_endpoint_response = self.api.delete(
+            f"/api/webhooks/{self.endpoint.pk}/"
+        )
         retry_response = self.api.post(
             f"/api/deliveries/{self.failed_delivery.pk}/retry/",
             {},
@@ -96,6 +99,7 @@ class ClientRoleAPITests(TestCase):
         self.assertEqual(list_response.status_code, 200)
         self.assertEqual(create_event_response.status_code, 403)
         self.assertEqual(update_endpoint_response.status_code, 403)
+        self.assertEqual(delete_endpoint_response.status_code, 403)
         self.assertEqual(retry_response.status_code, 403)
 
         self.endpoint.refresh_from_db()
@@ -110,6 +114,76 @@ class ClientRoleAPITests(TestCase):
             Event.objects.filter(client=self.tenant).count(),
             1,
         )
+
+    def test_platform_admin_can_delete_endpoint_in_another_workspace(self):
+        other_workspace = Client.objects.create(
+            client_no="platform-delete-empty",
+            name="Platform Delete Empty Workspace",
+            email="platform-delete-empty@example.com",
+        )
+        endpoint = WebhookEndpoint.objects.create(
+            client=other_workspace,
+            slug="empty-endpoint",
+            name="Empty Endpoint",
+            url="https://example.com/empty",
+            event_types=["order.created"],
+        )
+
+        with patch(
+            "apps.core.authentication.check_gatekeeper_permission",
+            return_value=True,
+        ) as permission_check:
+            response = self.api.delete(
+                f"/api/webhooks/{endpoint.pk}/",
+                HTTP_X_HOOKRELAY_CLIENT=str(other_workspace.pk),
+            )
+
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(
+            WebhookEndpoint.objects.filter(pk=endpoint.pk).exists()
+        )
+        permission_check.assert_called_once_with(
+            self.token, "hookrelay.platform_admin", self.user_id
+        )
+
+    def test_platform_admin_cannot_delete_endpoint_with_deliveries(self):
+        other_workspace = Client.objects.create(
+            client_no="platform-delete-has-deliveries",
+            name="Platform Delete Has Deliveries",
+            email="platform-delete-deliveries@example.com",
+        )
+        endpoint = WebhookEndpoint.objects.create(
+            client=other_workspace,
+            slug="endpoint-with-deliveries",
+            name="Endpoint With Deliveries",
+            url="https://example.com/has-deliveries",
+            event_types=["order.created"],
+        )
+        event = Event.objects.create(
+            client=other_workspace,
+            event_type="order.created",
+            payload={},
+        )
+        delivery = Delivery.objects.create(
+            event=event,
+            endpoint=endpoint,
+            status=Delivery.Status.FAILED,
+        )
+
+        with patch(
+            "apps.core.authentication.check_gatekeeper_permission",
+            return_value=True,
+        ):
+            response = self.api.delete(
+                f"/api/webhooks/{endpoint.pk}/",
+                HTTP_X_HOOKRELAY_CLIENT=str(other_workspace.pk),
+            )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertTrue(
+            WebhookEndpoint.objects.filter(pk=endpoint.pk).exists()
+        )
+        self.assertTrue(Delivery.objects.filter(pk=delivery.pk).exists())
 
     def assert_role_can_write(self, role):
         self.membership.role = role

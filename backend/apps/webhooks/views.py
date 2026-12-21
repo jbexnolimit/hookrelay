@@ -1,4 +1,5 @@
 from django.db import transaction
+from django.db.models import Count, Q
 from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
@@ -9,11 +10,26 @@ from apps.core.authentication import (
     HasClientAccess,
     HasClientWriteAccess,
     IntegrationCredentialAuthentication,
+    PlatformTenantAccess,
 )
+
+from apps.deliveries.models import Delivery
 
 from .models import WebhookEndpoint
 from .serializers import WebhookEndpointSerializer
 from .signing import encrypt_signing_secret, generate_signing_secret
+
+
+class HasWebhookEndpointWriteAccess(HasClientWriteAccess):
+    """Allow verified platform admins to delete endpoints in active tenants."""
+
+    def has_permission(self, request, view):
+        if (
+            request.method == "DELETE"
+            and isinstance(request.auth, PlatformTenantAccess)
+        ):
+            return HasClientAccess.has_permission(self, request, view)
+        return super().has_permission(request, view)
 
 
 class WebhookEndpointViewSet(viewsets.ModelViewSet):
@@ -25,6 +41,74 @@ class WebhookEndpointViewSet(viewsets.ModelViewSet):
         IntegrationCredentialAuthentication,
     ]
     permission_classes = [HasClientWriteAccess]
+
+    def get_permissions(self):
+        action_name = getattr(self, "action", None)
+        if action_name == "delivery_counts":
+            return [HasClientAccess()]
+        if action_name == "destroy":
+            return [HasWebhookEndpointWriteAccess()]
+        return super().get_permissions()
+
+    @action(detail=False, methods=["get"], url_path="delivery-counts")
+    def delivery_counts(self, request):
+        """Return compact, tenant-scoped delivery counts grouped by endpoint."""
+        client = request.auth.client
+        rows = list(
+            Delivery.objects.filter(
+                event__client=client,
+                endpoint__client=client,
+            )
+            .values("endpoint_id")
+            .annotate(
+                total=Count("id"),
+                delivered=Count(
+                    "id",
+                    filter=Q(status=Delivery.Status.DELIVERED),
+                ),
+                failed=Count(
+                    "id",
+                    filter=Q(status=Delivery.Status.FAILED),
+                ),
+                in_progress=Count(
+                    "id",
+                    filter=Q(
+                        status__in=[
+                            Delivery.Status.QUEUED,
+                            Delivery.Status.PROCESSING,
+                        ]
+                    ),
+                ),
+            )
+            .order_by("endpoint_id")
+        )
+        return Response({
+            "total_deliveries": sum(row["total"] for row in rows),
+            "counts": rows,
+        })
+
+    def destroy(self, request, *args, **kwargs):
+        # Enforce deletion safety server-side, even if a client bypasses
+        # the dashboard's delivery-count safeguard.
+        with transaction.atomic():
+            endpoint = self.get_object()
+            endpoint = WebhookEndpoint.objects.select_for_update().get(
+                pk=endpoint.pk,
+                client=request.auth.client,
+            )
+            if Delivery.objects.filter(endpoint=endpoint).exists():
+                return Response(
+                    {
+                        "detail": (
+                            "Cannot delete an endpoint that has delivery records."
+                        )
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            self.perform_destroy(endpoint)
+
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
     def get_queryset(self):
         queryset = WebhookEndpoint.objects.filter(

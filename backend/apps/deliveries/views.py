@@ -184,7 +184,7 @@ class DeliveryViewSet(
         with transaction.atomic():
             delivery = (
                 Delivery.objects.select_for_update()
-                .select_related("endpoint")
+                .select_related("event", "endpoint")
                 .get(pk=self.get_object().pk)
             )
 
@@ -194,6 +194,12 @@ class DeliveryViewSet(
             ):
                 return Response(
                     {"message": "Delivery claim is no longer current."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+
+            if delivery.event.client_id != delivery.endpoint.client_id:
+                return Response(
+                    {"message": "Delivery endpoint ownership does not match the event client."},
                     status=status.HTTP_409_CONFLICT,
                 )
 

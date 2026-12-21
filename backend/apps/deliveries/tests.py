@@ -697,6 +697,38 @@ class DeliveryResultCallbackTests(TestCase):
         self.assertEqual(current.status_code, 200)
         self.assertEqual(current.data["signing_secret"], secret)
 
+    def test_signing_secret_rejects_endpoint_owned_by_another_client(self):
+        from apps.core.models import Client
+
+        other_client = Client.objects.create(
+            client_no="callback-other-tenant",
+            name="Other Callback Tenant",
+            email="callback-other@example.com",
+        )
+        foreign_endpoint = WebhookEndpoint.objects.create(
+            client=other_client,
+            slug="foreign-callback-test",
+            name="Foreign Callback Endpoint",
+            url="http://127.0.0.1:8002/api/v1/webhooks/foreign",
+            event_types=["order.created"],
+            is_active=True,
+            signing_secret_encrypted=encrypt_signing_secret(
+                "foreign-tenant-secret"
+            ),
+        )
+
+        self.delivery.endpoint = foreign_endpoint
+        self.delivery.save(update_fields=["endpoint"])
+
+        response = self.client.post(
+            f"/api/deliveries/{self.delivery.pk}/signing-secret/",
+            {"claim_token": str(self.delivery.claim_token)},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertNotIn("signing_secret", response.data)
+
     @patch(
         "apps.webhooks.signing.decrypt_signing_secret",
         side_effect=ImproperlyConfigured("decryption failed"),
