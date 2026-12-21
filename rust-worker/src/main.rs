@@ -8,6 +8,7 @@ mod webhook_client;
 mod webhook_support;
 mod worker;
 mod worker_heartbeat;
+mod worker_shutdown;
 
 use anyhow::{Context, Result};
 use config::Config;
