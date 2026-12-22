@@ -24,7 +24,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.respond(404, {"error": "not found"})
 
     def do_POST(self):
-        if self.path in ("/fail", "/rate-limit"):
+        if self.path in ("/fail", "/rate-limit", "/reject"):
             length = int(self.headers.get("Content-Length", "0"))
             body = self.rfile.read(length)
             try:
@@ -50,6 +50,13 @@ class Handler(BaseHTTPRequestHandler):
             print(json.dumps(record), flush=True)
             if self.path == "/rate-limit":
                 return self.respond(429, {"error": "intentional rate limit"})
+            if self.path == "/reject" or (
+                self.path == "/fail"
+                and isinstance(payload, dict)
+                and isinstance(payload.get("payload"), dict)
+                and payload["payload"].get("dashboard_retry_test") is True
+            ):
+                return self.respond(422, {"error": "intentional non-retryable test failure"})
             return self.respond(500, {"error": "intentional test failure"})
 
         length = int(self.headers.get("Content-Length", "0"))

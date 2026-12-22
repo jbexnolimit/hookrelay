@@ -1,5 +1,9 @@
+import json
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 from uuid import UUID
 
+from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.validators import validate_email, validate_slug
 from django.db import IntegrityError, transaction
@@ -12,6 +16,7 @@ from rest_framework.views import APIView
 
 from apps.core.authentication import (
     GatekeeperPlatformAdminAuthentication,
+    GatekeeperUnavailable,
     HasPlatformAdminAccess,
 )
 from apps.core.credentials import issue_integration_credential
@@ -85,11 +90,50 @@ def client_payload(client):
     }
 
 
-def membership_payload(membership):
+def gatekeeper_user_email(token, user_id):
+    base_url = getattr(settings, "GATEKEEPER_URL", "").rstrip("/")
+    if not base_url or not isinstance(token, str):
+        raise GatekeeperUnavailable()
+
+    req = Request(
+        f"{base_url}/api/auth/users/{user_id}",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+        },
+        method="GET",
+    )
+
+    try:
+        with urlopen(req, timeout=2) as response:
+            if response.status != 200:
+                raise GatekeeperUnavailable()
+            payload = json.loads(response.read(65536))
+    except HTTPError as exc:
+        if exc.code == 404:
+            return None
+        raise GatekeeperUnavailable() from None
+    except (URLError, TimeoutError, OSError, ValueError, TypeError):
+        raise GatekeeperUnavailable() from None
+
+    if (
+        not isinstance(payload, dict)
+        or payload.get("id") != str(user_id)
+        or payload.get("is_active") is not True
+        or not isinstance(payload.get("email"), str)
+        or not payload["email"].strip()
+    ):
+        raise GatekeeperUnavailable()
+
+    return payload["email"]
+
+
+def membership_payload(membership, email=None):
     return {
         "id": membership.pk,
         "client_id": str(membership.client_id),
         "gatekeeper_user_id": str(membership.gatekeeper_user_id),
+        "email": email,
         "role": membership.role,
         "is_active": membership.is_active,
         "created_at": membership.created_at,
@@ -186,7 +230,14 @@ class PlatformMembershipListCreateView(PlatformAdminAPIView):
         client = get_client_or_404(client_id)
         memberships = ClientMembership.objects.filter(client=client)
         return Response([
-            membership_payload(membership) for membership in memberships
+            membership_payload(
+                membership,
+                gatekeeper_user_email(
+                    request.auth,
+                    membership.gatekeeper_user_id,
+                ),
+            )
+            for membership in memberships
         ])
 
     def post(self, request, client_id):
