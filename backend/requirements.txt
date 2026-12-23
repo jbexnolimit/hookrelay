@@ -1,5 +1,6 @@
 asgiref==3.12.1
 Django==6.1.2
+gunicorn==23.0.0
 djangorestframework==3.18.3
 kafka-python==3.0.11
 psycopg==3.3.6

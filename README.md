@@ -586,6 +586,70 @@ that failed DLQ publication does not advance the source offset and that
 recovery publishes the envelope and commits the offset. Unique test topics
 are retained for inspection and are not deleted automatically.
 
+## Production deployment
+
+The root `docker-compose.yml` provides a single-host production-oriented stack
+with the Django API, Rust delivery worker, retry scheduler, PostgreSQL, and
+Kafka. It is not highly available; Kafka runs as a single broker.
+
+### Prerequisites
+
+- Docker Engine and the Docker Compose plugin.
+- A domain and host-based reverse proxy with valid HTTPS/TLS.
+- A reachable Gatekeeper API and an HTTPS API URL reachable by the worker.
+- Secure storage for production secrets and database backups.
+
+### Configure production
+
+1. Copy `.env.production.example` to `.env.production`.
+2. Replace every placeholder with secure values. Use unique Django and database
+   secrets, and a worker secret of at least 32 characters.
+
+3. Generate separate valid Fernet keys for endpoint and credential encryption.
+   Keep them stable and securely backed up; losing a key may make encrypted
+   values unreadable.
+4. Set `DJANGO_ALLOWED_HOSTS` to the actual API hostname and configure
+   `GATEKEEPER_URL` to an address reachable from the API container.
+5. Set `DJANGO_API_BASE_URL` to an HTTPS address reachable from inside the
+   worker container. Verify DNS, routing, and TLS from that network.
+6. Keep `.env.production` out of version control and restrict access, for
+   example with `chmod 600 .env.production`.
+
+Never use example placeholder values in a live deployment.
+
+### HTTPS reverse proxy
+
+Terminate TLS at the host reverse proxy and forward requests to
+`127.0.0.1:18001`, or the configured `API_HOST_PORT`. The API port is bound to
+loopback by default and should not be exposed directly to the public internet.
+Preserve the correct host and overwrite `X-Forwarded-Proto` with the actual
+client-facing scheme. Django trusts this header when
+`DJANGO_USE_X_FORWARDED_PROTO` is enabled, so only use it behind a proxy you
+control. Verify HTTPS and certificate renewal before relying on HSTS.
+
+The worker HTTPS API URL must be reachable from its own container. Do not
+enable the worker insecure-HTTP development option in production.
+
+### Validate and deploy deliberately
+
+Validate Compose without starting services:
+
+```bash
+HOOKRELAY_ENV_FILE=.env.production docker compose --env-file .env.production -f docker-compose.yml config --quiet
+```
+
+Before deployment or upgrade, take and verify a database backup and review the
+release changes. Build images and run Django migrations as an explicit step;
+this Compose file does not automatically run migrations. After starting the
+stack, verify the API health endpoint, worker heartbeats, Kafka topic
+availability, and end-to-end delivery and retry behavior. Container health
+alone does not prove the full delivery pipeline works.
+
+PostgreSQL and Kafka use named persistent volumes and are not published on host
+ports. A named volume is not a backup: test database restore procedures and
+plan separately for Kafka data and replay needs. Protect backups and encryption
+keys as secrets.
+
 ## Docker Commands
 
 Start infrastructure:

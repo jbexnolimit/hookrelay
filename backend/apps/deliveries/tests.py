@@ -955,6 +955,10 @@ class ManualDeliveryRetryTests(TestCase):
         )
 
     def test_outbox_creation_failure_rolls_back_manual_retry(self):
+        self.delivery.attempt_count = 4
+        self.delivery.last_error = "Previous retry error."
+        self.delivery.save(update_fields=["attempt_count", "last_error"])
+
         with patch(
             "apps.deliveries.claims.enqueue_delivery_task",
             side_effect=RuntimeError("Database unavailable"),
@@ -965,10 +969,8 @@ class ManualDeliveryRetryTests(TestCase):
         self.delivery.refresh_from_db()
         self.assertEqual(self.delivery.status, Delivery.Status.FAILED)
         self.assertIsNone(self.delivery.claim_token)
-        self.assertEqual(
-            self.delivery.last_error,
-            "Maximum automatic attempts reached.",
-        )
+        self.assertEqual(self.delivery.attempt_count, 4)
+        self.assertEqual(self.delivery.last_error, "Previous retry error.")
         self.assertEqual(OutboxMessage.objects.count(), 0)
 
 

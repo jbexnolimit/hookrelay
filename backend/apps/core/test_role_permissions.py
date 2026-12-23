@@ -67,7 +67,7 @@ class ClientRoleAPITests(TestCase):
             event=event,
             endpoint=self.endpoint,
             status=Delivery.Status.FAILED,
-            attempt_count=5,
+            attempt_count=4,
             max_attempts=5,
             last_error="Role permission test",
         )
@@ -208,7 +208,7 @@ class ClientRoleAPITests(TestCase):
 
         # Avoid invoking the actual queue integration in this permission
         # test. The API authorization and retry state transition still run.
-        with patch("apps.deliveries.views.enqueue_delivery_task"):
+        with patch("apps.deliveries.claims.enqueue_delivery_task"):
             retry_response = self.api.post(
                 f"/api/deliveries/{self.failed_delivery.pk}/retry/",
                 {},

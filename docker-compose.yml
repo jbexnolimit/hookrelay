@@ -1,37 +1,28 @@
-
 services:
   postgres:
     image: postgres:16
-    container_name: hookrelay-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_DB: ${DB_NAME:-hookrelay_db}
-      POSTGRES_USER: ${DB_USER:-hookrelay_user}
-      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD must be set}
-    ports:
-      - "${DB_PORT:-5433}:5432"
+      POSTGRES_DB: ${DB_NAME:?Set DB_NAME}
+      POSTGRES_USER: ${DB_USER:?Set DB_USER}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD}
     volumes:
       - hookrelay_postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test:
-        - CMD-SHELL
-        - pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 5s
       timeout: 5s
       retries: 5
 
   kafka:
     image: apache/kafka:4.3.1
-    container_name: hookrelay-kafka
     restart: unless-stopped
-    ports:
-      - "9092:9092"
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
-      KAFKA_LISTENERS: INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
-      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://localhost:9092
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:29092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
       KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
       KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
@@ -43,9 +34,7 @@ services:
     volumes:
       - hookrelay_kafka_data:/var/lib/kafka/data
     healthcheck:
-      test:
-        - CMD-SHELL
-        - /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:29092 --list >/dev/null 2>&1"]
       interval: 10s
       timeout: 10s
       retries: 12
@@ -53,29 +42,90 @@ services:
 
   kafka-init:
     image: apache/kafka:4.3.1
-    container_name: hookrelay-kafka-init
     depends_on:
       kafka:
         condition: service_healthy
     entrypoint: ["/bin/bash", "-c"]
     command:
       - |
-        /opt/kafka/bin/kafka-topics.sh \
-          --bootstrap-server kafka:29092 \
-          --create \
-          --if-not-exists \
-          --topic hookrelay.delivery-tasks \
-          --partitions 1 \
-          --replication-factor 1
-        /opt/kafka/bin/kafka-topics.sh \
-          --bootstrap-server kafka:29092 \
-          --create \
-          --if-not-exists \
-          --topic hookrelay.delivery-tasks.dlq \
-          --partitions 1 \
-          --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic hookrelay.delivery-tasks --partitions 1 --replication-factor 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 --create --if-not-exists --topic hookrelay.delivery-tasks.dlq --partitions 1 --replication-factor 1
     restart: "no"
 
+
+  api:
+    build:
+      context: ./backend
+    restart: unless-stopped
+    env_file:
+      - ${HOOKRELAY_ENV_FILE:-.env.production}
+    environment:
+      DJANGO_DEBUG: "0"
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:?Set DJANGO_ALLOWED_HOSTS}
+      DJANGO_SECURE_HSTS_SECONDS: ${DJANGO_SECURE_HSTS_SECONDS:-31536000}
+      DJANGO_USE_X_FORWARDED_PROTO: "true"
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_DELIVERY_TOPIC: hookrelay.delivery-tasks
+    ports:
+      - "${API_BIND_ADDRESS:-127.0.0.1}:${API_HOST_PORT:-18001}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health/', timeout=3)"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  worker:
+    build:
+      context: ./rust-worker
+    restart: unless-stopped
+    env_file:
+      - ${HOOKRELAY_ENV_FILE:-.env.production}
+    environment:
+      KAFKA_BROKERS: kafka:29092
+      KAFKA_TOPIC: hookrelay.delivery-tasks
+      KAFKA_DLQ_TOPIC: hookrelay.delivery-tasks.dlq
+      KAFKA_GROUP_ID: hookrelay-rust-worker
+      HTTP_TIMEOUT_SECONDS: "10"
+      DELIVERY_PROCESSING_TIMEOUT_SECONDS: "240"
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      api:
+        condition: service_healthy
+
+  scheduler:
+    build:
+      context: ./backend
+    restart: unless-stopped
+    env_file:
+      - ${HOOKRELAY_ENV_FILE:-.env.production}
+    environment:
+      DJANGO_DEBUG: "0"
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:?Set DJANGO_ALLOWED_HOSTS}
+      DJANGO_SECURE_HSTS_SECONDS: ${DJANGO_SECURE_HSTS_SECONDS:-31536000}
+      DJANGO_USE_X_FORWARDED_PROTO: "true"
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_DELIVERY_TOPIC: hookrelay.delivery-tasks
+    command: ["python", "manage.py", "run_delivery_retry_scheduler", "--interval", "10", "--batch-size", "100", "--stale-after-seconds", "300"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
 volumes:
   hookrelay_postgres_data:
   hookrelay_kafka_data:
